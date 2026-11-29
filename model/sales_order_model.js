@@ -58,6 +58,7 @@ const SalesOrder = {
           WHEN so.quantity_pcs = 0 THEN 3
           ELSE 1
         END ASC,
+        COALESCE(NULLIF(so.order_date, ''), '1970-01-01') DESC,
         so.id DESC
     `;
     const [rows] = await db.query(query);
@@ -465,6 +466,7 @@ const SalesOrder = {
           WHEN so.quantity_pcs = 0 THEN 3
           ELSE 1
         END ASC,
+        COALESCE(NULLIF(so.order_date, ''), '1970-01-01') DESC,
         so.id DESC
       LIMIT ? OFFSET ?
     `;
