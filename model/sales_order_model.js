@@ -285,9 +285,13 @@ const SalesOrder = {
     let whereConditions = [];
     let queryParams = [];
 
-    // Multi-term search - split by space, must match ALL terms (AND logic)
+    // Multi-term search - split by whitespace/commas, strip surrounding punctuation, must match ALL terms (AND logic)
     if (search && search.trim()) {
-      const terms = search.trim().split(/\s+/).filter(t => t.length > 0);
+      const terms = search
+        .trim()
+        .split(/[\s,;]+/)
+        .map(t => t.replace(/^[()[\]{}'"`.,;:\s]+|[()[\]{}'"`.,;:\s]+$/g, '').trim())
+        .filter(t => t.length > 0);
       if (terms.length > 0) {
         const dynamicStatusExpr = `(CASE
           WHEN so.initial_qty IS NULL THEN 'Uninvoiced'
@@ -353,6 +357,8 @@ const SalesOrder = {
             'so.item_code',
             'so.finish',
             'so.manufacturer_name',
+            'so.invoice_status',
+            `${dynamicStatusExpr}`,
             'so.po_vr',
             'so.note',
             'so.order_stock',
