@@ -13,7 +13,7 @@ router.post('/', checkPermission(permission), masterController.createItem);
 router.post('/getAllMaster', checkPermission(permission), masterController.getAllItems);
 router.post('/updateMaster', checkPermission(permission), masterController.updateItem);
 router.post('/deleteMaster', checkPermission(permission), masterController.deleteItem);
-router.post('/getItemCodes', checkPermission(permission), masterController.getItemCodes);
+router.post('/getItemCodes', checkPermission([permission, 'job_work', 'job-work']), masterController.getItemCodes);
 router.post('/batchUpdate', checkPermission(permission), masterController.batchUpdateItems);
 router.post('/batchDelete', checkPermission(permission), masterController.batchDeleteItems);
 router.post('/createInventoryFromMaster', checkPermission(permission), masterController.createInventoryFromMaster);

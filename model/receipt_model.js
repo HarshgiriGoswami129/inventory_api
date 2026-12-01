@@ -253,6 +253,10 @@ const Receipt = {
                   await connection.query('UPDATE customer_details SET no_2 = COALESCE(no_2, 0) + ? WHERE contact_id = ?', [absAmount, receipt.contact_id]);
                 }
               }
+            } else if (receipt.account_type === 'NO_1') {
+              await connection.query('UPDATE customer_details SET no_1 = COALESCE(no_1, 0) + ? WHERE contact_id = ?', [absAmount, receipt.contact_id]);
+            } else if (receipt.account_type === 'NO_2') {
+              await connection.query('UPDATE customer_details SET no_2 = COALESCE(no_2, 0) + ? WHERE contact_id = ?', [absAmount, receipt.contact_id]);
             }
           }
         }
@@ -502,14 +506,17 @@ const Receipt = {
           : new Date().toISOString().split("T")[0];
 
       // Step 1: Insert into receipts (contact_id = customer_id, account_id = NULL)
+      const normalizedAccountType =
+        account_type === "NO_1" || account_type === "NO_2" ? account_type : null;
       const receiptQuery = `
-        INSERT INTO receipts (date, amount, contact_id, account_id, description, reference, note, user_id)
-        VALUES (?, ?, ?, NULL, ?, ?, ?, ?)
+        INSERT INTO receipts (date, amount, contact_id, account_id, account_type, description, reference, note, user_id)
+        VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)
       `;
       const [receiptResult] = await connection.query(receiptQuery, [
         txnDate,
         transferAmount,
         customer_id,
+        normalizedAccountType,
         receiptDesc,
         txnRef,
         txnNote,
@@ -647,6 +654,21 @@ const Receipt = {
            WHERE contact_id = ?`,
           [oldAmount, oldCustomerId]
         );
+        if (existingReceipt.account_type === "NO_1") {
+          await connection.query(
+            `UPDATE customer_details 
+             SET no_1 = COALESCE(no_1, 0) + ? 
+             WHERE contact_id = ?`,
+            [oldAmount, oldCustomerId]
+          );
+        } else if (existingReceipt.account_type === "NO_2") {
+          await connection.query(
+            `UPDATE customer_details 
+             SET no_2 = COALESCE(no_2, 0) + ? 
+             WHERE contact_id = ?`,
+            [oldAmount, oldCustomerId]
+          );
+        }
       }
 
       if (oldSupplierId) {
@@ -686,11 +708,13 @@ const Receipt = {
           : new Date().toISOString().split("T")[0];
 
       // Step 5: Update receipt
+      const normalizedAccountType =
+        account_type === "NO_1" || account_type === "NO_2" ? account_type : null;
       await connection.query(
         `UPDATE receipts 
-         SET date = ?, amount = ?, contact_id = ?, description = ?, reference = ?, note = ?, user_id = COALESCE(?, user_id)
+         SET date = ?, amount = ?, contact_id = ?, account_type = ?, description = ?, reference = ?, note = ?, user_id = COALESCE(?, user_id)
          WHERE id = ?`,
-        [txnDate, newTransferAmount, customer_id, receiptDesc, txnRef, txnNote, user_id, id]
+        [txnDate, newTransferAmount, customer_id, normalizedAccountType, receiptDesc, txnRef, txnNote, user_id, id]
       );
 
       // Step 6: Update paired payment (or insert if not found)
