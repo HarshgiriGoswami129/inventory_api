@@ -1,5 +1,37 @@
 const { recalculateSupplierPIBalances } = require('../utils/supplier_balance_helper');
 const db = require('../config/db');
+
+let accountTypeColumnPromise = null;
+const ensureAccountTypeColumn = async () => {
+  if (!accountTypeColumnPromise) {
+    accountTypeColumnPromise = (async () => {
+      try {
+        const [cols] = await db.query("SHOW COLUMNS FROM receipts LIKE 'account_type'");
+        if (cols && cols.length > 0) return true;
+        await db.query(
+          "ALTER TABLE receipts ADD COLUMN account_type VARCHAR(20) DEFAULT NULL AFTER account_id",
+        );
+        return true;
+      } catch (err) {
+        if (
+          err &&
+          (err.code === "ER_DUP_FIELDNAME" ||
+            String(err.message || "").includes("Duplicate column"))
+        ) {
+          return true;
+        }
+        console.warn("Could not ensure receipts.account_type column:", err.message);
+        accountTypeColumnPromise = null;
+        return false;
+      }
+    })();
+  }
+  return accountTypeColumnPromise;
+};
+
+// Best-effort schema check on module load
+ensureAccountTypeColumn().catch(() => {});
+
 const Receipt = {
   create: async (receiptData) => {
     const connection = await db.getConnection();
@@ -450,6 +482,7 @@ const Receipt = {
   },
 
   createDirectSupplierTransfer: async (transferData) => {
+    const hasAccountTypeCol = await ensureAccountTypeColumn();
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
@@ -508,20 +541,36 @@ const Receipt = {
       // Step 1: Insert into receipts (contact_id = customer_id, account_id = NULL)
       const normalizedAccountType =
         account_type === "NO_1" || account_type === "NO_2" ? account_type : null;
-      const receiptQuery = `
+      const receiptQuery = hasAccountTypeCol
+        ? `
         INSERT INTO receipts (date, amount, contact_id, account_id, account_type, description, reference, note, user_id)
         VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)
+      `
+        : `
+        INSERT INTO receipts (date, amount, contact_id, account_id, description, reference, note, user_id)
+        VALUES (?, ?, ?, NULL, ?, ?, ?, ?)
       `;
-      const [receiptResult] = await connection.query(receiptQuery, [
-        txnDate,
-        transferAmount,
-        customer_id,
-        normalizedAccountType,
-        receiptDesc,
-        txnRef,
-        txnNote,
-        user_id || null,
-      ]);
+      const receiptParams = hasAccountTypeCol
+        ? [
+            txnDate,
+            transferAmount,
+            customer_id,
+            normalizedAccountType,
+            receiptDesc,
+            txnRef,
+            txnNote,
+            user_id || null,
+          ]
+        : [
+            txnDate,
+            transferAmount,
+            customer_id,
+            receiptDesc,
+            txnRef,
+            txnNote,
+            user_id || null,
+          ];
+      const [receiptResult] = await connection.query(receiptQuery, receiptParams);
 
       // Step 2: Insert into payments (contact_id = supplier_id, account_id = NULL)
       const paymentQuery = `
@@ -592,6 +641,7 @@ const Receipt = {
   },
 
   updateDirectSupplierTransfer: async (id, transferData) => {
+    const hasAccountTypeCol = await ensureAccountTypeColumn();
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
@@ -710,12 +760,21 @@ const Receipt = {
       // Step 5: Update receipt
       const normalizedAccountType =
         account_type === "NO_1" || account_type === "NO_2" ? account_type : null;
-      await connection.query(
-        `UPDATE receipts 
-         SET date = ?, amount = ?, contact_id = ?, account_type = ?, description = ?, reference = ?, note = ?, user_id = COALESCE(?, user_id)
-         WHERE id = ?`,
-        [txnDate, newTransferAmount, customer_id, normalizedAccountType, receiptDesc, txnRef, txnNote, user_id, id]
-      );
+      if (hasAccountTypeCol) {
+        await connection.query(
+          `UPDATE receipts 
+           SET date = ?, amount = ?, contact_id = ?, account_type = ?, description = ?, reference = ?, note = ?, user_id = COALESCE(?, user_id)
+           WHERE id = ?`,
+          [txnDate, newTransferAmount, customer_id, normalizedAccountType, receiptDesc, txnRef, txnNote, user_id, id]
+        );
+      } else {
+        await connection.query(
+          `UPDATE receipts 
+           SET date = ?, amount = ?, contact_id = ?, description = ?, reference = ?, note = ?, user_id = COALESCE(?, user_id)
+           WHERE id = ?`,
+          [txnDate, newTransferAmount, customer_id, receiptDesc, txnRef, txnNote, user_id, id]
+        );
+      }
 
       // Step 6: Update paired payment (or insert if not found)
       let paymentId = existingPayment?.id;
