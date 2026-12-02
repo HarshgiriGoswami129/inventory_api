@@ -6,7 +6,7 @@ const sanitizeDate = (val) => {
   if (typeof val === 'string' && val.trim() === '') return null;
   return val;
 };
-const dateFields = new Set(['date', 'due_date', 'note_date']);
+const dateFields = new Set(['date', 'due_date', 'note_date', 'opening_due_date']);
 
 const validContactColumns = new Set([
   'contact_name', 'type', 'code', 'email', 'image_url', 'address', 'category_type', 'updated_by'
@@ -15,18 +15,76 @@ const validContactColumns = new Set([
 const validCustomerDetailColumns = new Set([
   'credit_period', 'billing_address', 'delivery_address', 'gstin', 'pan',
   'place_of_supply', 'reverse_charge', 'type_of_registration', 'total_amount',
-  'notes', 'payment', 'date', 'order_follow_up', 'no_1', 'no_2', 'category_type', 'opening_no_1', 'opening_no_2', 'opening_balance'
+  'notes', 'payment', 'date', 'order_follow_up', 'no_1', 'no_2', 'category_type',
+  'opening_no_1', 'opening_no_2', 'opening_balance', 'opening_due_date'
 ]);
 
 const validSupplierDetailColumns = new Set([
   'credit_limit', 'division', 'due_date', 'payment_status', 'note', 'total_amount',
-  'notes', 'payment', 'date', 'order_follow_up', 'note_date', 'category_type', 'no_1', 'no_2', 'opening_no_1', 'opening_no_2', 'opening_balance',
+  'notes', 'payment', 'date', 'order_follow_up', 'note_date', 'category_type',
+  'no_1', 'no_2', 'opening_no_1', 'opening_no_2', 'opening_balance', 'opening_due_date',
   'material_type', 'opening_net_kg', 'total_net_kg'
 ]);
+
+let openingDueDateColPromise = null;
+const ensureTableColumn = async (tableName, columnName, alterSql) => {
+  try {
+    const [cols] = await db.query(`SHOW COLUMNS FROM ${tableName} LIKE ?`, [columnName]);
+    if (cols && cols.length > 0) return true;
+    await db.query(alterSql);
+    return true;
+  } catch (err) {
+    if (err && (err.code === 'ER_DUP_FIELDNAME' || String(err.message || '').includes('Duplicate column'))) {
+      return true;
+    }
+    console.warn(`Could not ensure ${tableName}.${columnName}:`, err.message);
+    return false;
+  }
+};
+
+const ensureOpeningDueDateColumns = async () => {
+  if (!openingDueDateColPromise) {
+    openingDueDateColPromise = (async () => {
+      const [customerHasOpeningDueDate, supplierHasOpeningDueDate] = await Promise.all([
+        ensureTableColumn(
+          'customer_details',
+          'opening_due_date',
+          'ALTER TABLE customer_details ADD COLUMN opening_due_date DATE DEFAULT NULL AFTER opening_balance'
+        ),
+        ensureTableColumn(
+          'supplier_details',
+          'opening_due_date',
+          'ALTER TABLE supplier_details ADD COLUMN opening_due_date DATE DEFAULT NULL AFTER opening_balance'
+        ),
+      ]);
+      if (!customerHasOpeningDueDate || !supplierHasOpeningDueDate) {
+        openingDueDateColPromise = null;
+      }
+      return { customerHasOpeningDueDate, supplierHasOpeningDueDate };
+    })();
+  }
+  return openingDueDateColPromise;
+};
+
+const getOpeningDueDateSelectSql = ({ customerHasOpeningDueDate, supplierHasOpeningDueDate }) => {
+  if (customerHasOpeningDueDate && supplierHasOpeningDueDate) {
+    return "COALESCE(DATE_FORMAT(cd.opening_due_date, '%Y-%m-%d'), DATE_FORMAT(sd.opening_due_date, '%Y-%m-%d')) AS opening_due_date";
+  }
+  if (customerHasOpeningDueDate) {
+    return "DATE_FORMAT(cd.opening_due_date, '%Y-%m-%d') AS opening_due_date";
+  }
+  if (supplierHasOpeningDueDate) {
+    return "DATE_FORMAT(sd.opening_due_date, '%Y-%m-%d') AS opening_due_date";
+  }
+  return 'NULL AS opening_due_date';
+};
+
+ensureOpeningDueDateColumns().catch(() => {});
 
 const Contact = {
   // --- REWRITTEN create function ---
   create: async (contactData) => {
+    const { customerHasOpeningDueDate, supplierHasOpeningDueDate } = await ensureOpeningDueDateColumns();
     const { type, ...baseData } = contactData;
     const connection = await db.getConnection();
 
@@ -46,27 +104,31 @@ const Contact = {
           credit_period, billing_address, delivery_address, gstin, pan,
           place_of_supply, reverse_charge, type_of_registration, total_amount,
           // ADD these new fields
-          notes, payment, date, order_follow_up, no_1, no_2
+          notes, payment, date, order_follow_up, no_1, no_2, opening_due_date
         } = baseData.details || {};
 
         // Update the INSERT query
         const opNo1 = baseData.details?.opening_no_1 !== undefined && baseData.details?.opening_no_1 !== "" ? (parseFloat(baseData.details.opening_no_1) || 0) : (parseFloat(no_1) || 0);
         const opNo2 = baseData.details?.opening_no_2 !== undefined && baseData.details?.opening_no_2 !== "" ? (parseFloat(baseData.details.opening_no_2) || 0) : (parseFloat(no_2) || 0);
         const opBal = baseData.details?.opening_balance !== undefined && baseData.details?.opening_balance !== "" ? (parseFloat(baseData.details.opening_balance) || 0) : (total_amount !== undefined && total_amount !== "" ? (parseFloat(total_amount) || 0) : (opNo1 + opNo2));
+        const opDueDate = sanitizeDate(opening_due_date ?? baseData.opening_due_date);
 
-        const customerQuery = `INSERT INTO customer_details 
-        (contact_id, credit_period, billing_address, delivery_address, gstin, pan, 
-         place_of_supply, reverse_charge, type_of_registration, total_amount,
-         notes, payment, date, order_follow_up, no_1, no_2, opening_no_1, opening_no_2, opening_balance) 
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-
-        // Add the new values to the array
-        await connection.query(customerQuery, [
+        const customerCols = [
+          'contact_id', 'credit_period', 'billing_address', 'delivery_address', 'gstin', 'pan',
+          'place_of_supply', 'reverse_charge', 'type_of_registration', 'total_amount',
+          'notes', 'payment', 'date', 'order_follow_up', 'no_1', 'no_2', 'opening_no_1', 'opening_no_2', 'opening_balance',
+          ...(customerHasOpeningDueDate ? ['opening_due_date'] : [])
+        ];
+        const customerVals = [
           contactId, credit_period, billing_address, delivery_address, gstin, pan,
           place_of_supply, reverse_charge, type_of_registration, total_amount !== undefined && total_amount !== "" ? total_amount : opBal,
           notes, payment, sanitizeDate(date), order_follow_up, no_1 !== undefined && no_1 !== "" ? no_1 : opNo1, no_2 !== undefined && no_2 !== "" ? no_2 : opNo2,
-          opNo1, opNo2, opBal
-        ]);
+          opNo1, opNo2, opBal,
+          ...(customerHasOpeningDueDate ? [opDueDate] : [])
+        ];
+        const customerQuery = `INSERT INTO customer_details (${customerCols.join(', ')}) VALUES (${customerCols.map(() => '?').join(', ')})`;
+
+        await connection.query(customerQuery, customerVals);
       }
       else if (type === 'Supplier') {
         // Add the new fields here
@@ -74,7 +136,7 @@ const Contact = {
           credit_limit, division, due_date, payment_status, note, total_amount,
           // ADD these new fields
           notes, payment, date, order_follow_up, note_date,
-          no_1, no_2,
+          no_1, no_2, opening_due_date,
           material_type, opening_net_kg
         } = baseData.details || {};
 
@@ -84,20 +146,24 @@ const Contact = {
         const opBal = baseData.details?.opening_balance !== undefined && baseData.details?.opening_balance !== "" ? (parseFloat(baseData.details.opening_balance) || 0) : (total_amount !== undefined && total_amount !== "" ? (parseFloat(total_amount) || 0) : (opNo1 + opNo2));
         const opNetKg = parseFloat(opening_net_kg || baseData.details?.opening_net_kg || 0) || 0;
         const matType = material_type || baseData.details?.material_type || null;
+        const opDueDate = sanitizeDate(opening_due_date ?? baseData.opening_due_date);
 
-        const supplierQuery = `INSERT INTO supplier_details 
-        (contact_id, credit_limit, division, due_date, payment_status, note, total_amount,
-         notes, payment, date, order_follow_up, note_date, no_1, no_2, opening_no_1, opening_no_2, opening_balance,
-         material_type, opening_net_kg, total_net_kg) 
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-
-        // Add the new values to the array
-        await connection.query(supplierQuery, [
+        const supplierCols = [
+          'contact_id', 'credit_limit', 'division', 'due_date', 'payment_status', 'note', 'total_amount',
+          'notes', 'payment', 'date', 'order_follow_up', 'note_date', 'no_1', 'no_2', 'opening_no_1', 'opening_no_2', 'opening_balance',
+          ...(supplierHasOpeningDueDate ? ['opening_due_date'] : []),
+          'material_type', 'opening_net_kg', 'total_net_kg'
+        ];
+        const supplierVals = [
           contactId, credit_limit, division, sanitizeDate(due_date), payment_status, note, total_amount !== undefined && total_amount !== "" ? total_amount : opBal,
           notes, payment, sanitizeDate(date), order_follow_up, sanitizeDate(note_date), no_1 !== undefined && no_1 !== "" ? no_1 : opNo1, no_2 !== undefined && no_2 !== "" ? no_2 : opNo2,
           opNo1, opNo2, opBal,
+          ...(supplierHasOpeningDueDate ? [opDueDate] : []),
           matType, opNetKg, opNetKg
-        ]);
+        ];
+        const supplierQuery = `INSERT INTO supplier_details (${supplierCols.join(', ')}) VALUES (${supplierCols.map(() => '?').join(', ')})`;
+
+        await connection.query(supplierQuery, supplierVals);
       }
 
       await connection.commit();
@@ -113,6 +179,8 @@ const Contact = {
 
   // --- Find by ID function ---
   findById: async (id) => {
+    const colState = await ensureOpeningDueDateColumns();
+    const openingDueDateSelect = getOpeningDueDateSelectSql(colState);
     const query = `
         SELECT
             c.*,
@@ -130,6 +198,7 @@ const Contact = {
             COALESCE(cd.opening_no_1, sd.opening_no_1, 0) AS opening_no_1,
             COALESCE(cd.opening_no_2, sd.opening_no_2, 0) AS opening_no_2,
             COALESCE(cd.opening_balance, sd.opening_balance, 0) AS opening_balance,
+            ${openingDueDateSelect},
             CASE 
               WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
                 COALESCE((SELECT SUM(i.reference_no_1) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
@@ -164,6 +233,8 @@ const Contact = {
 
   // --- REWRITTEN findAll function ---
   findAll: async () => {
+    const colState = await ensureOpeningDueDateColumns();
+    const openingDueDateSelect = getOpeningDueDateSelectSql(colState);
     const query = `
         SELECT
             c.*,
@@ -181,6 +252,7 @@ const Contact = {
             COALESCE(cd.opening_no_1, sd.opening_no_1, 0) AS opening_no_1,
             COALESCE(cd.opening_no_2, sd.opening_no_2, 0) AS opening_no_2,
             COALESCE(cd.opening_balance, sd.opening_balance, 0) AS opening_balance,
+            ${openingDueDateSelect},
             CASE 
               WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
                 COALESCE((SELECT SUM(i.reference_no_1) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
@@ -231,6 +303,9 @@ const Contact = {
 
 
   update: async (id, updateData) => {
+    const colState = await ensureOpeningDueDateColumns();
+    const { customerHasOpeningDueDate, supplierHasOpeningDueDate } = colState;
+    const openingDueDateSelect = getOpeningDueDateSelectSql(colState);
     const connection = await db.getConnection();
 
     try {
@@ -282,6 +357,7 @@ const Contact = {
         const customerValues = [];
         for (const [key, value] of Object.entries(details)) {
           if (!validCustomerDetailColumns.has(key)) continue;
+          if (key === 'opening_due_date' && !customerHasOpeningDueDate) continue;
           let val = dateFields.has(key) ? sanitizeDate(value) : value;
 
           if (key === 'total_amount') {
@@ -318,6 +394,7 @@ const Contact = {
 
         for (const [key, value] of Object.entries(details)) {
           if (!validSupplierDetailColumns.has(key)) continue;
+          if (key === 'opening_due_date' && !supplierHasOpeningDueDate) continue;
           supplierFields.push(`${key} = ?`);
           supplierValues.push(dateFields.has(key) ? sanitizeDate(value) : value);
         }
@@ -354,6 +431,7 @@ const Contact = {
             COALESCE(cd.opening_no_1, sd.opening_no_1, 0) AS opening_no_1,
             COALESCE(cd.opening_no_2, sd.opening_no_2, 0) AS opening_no_2,
             COALESCE(cd.opening_balance, sd.opening_balance, 0) AS opening_balance,
+            ${openingDueDateSelect},
             CASE 
               WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
                 COALESCE((SELECT SUM(i.reference_no_1) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
@@ -501,6 +579,8 @@ const Contact = {
 
   // Paginated search with multi-term support and type filter
   findAllPaginated: async ({ page = 1, limit = 10000, search = '', type = '', sortBy = 'c.contact_name', sortOrder = 'ASC' }) => {
+    const colState = await ensureOpeningDueDateColumns();
+    const openingDueDateSelect = getOpeningDueDateSelectSql(colState);
     const offset = (page - 1) * limit;
 
     let whereConditions = [];
@@ -569,15 +649,16 @@ const Contact = {
                 )
               ELSE COALESCE(sd.total_amount, 0)
             END AS total_amount,
-            cd.notes, cd.payment, cd.date, cd.order_follow_up,
-            COALESCE(cd.opening_no_1, sd.opening_no_1, 0) AS opening_no_1,
-            COALESCE(cd.opening_no_2, sd.opening_no_2, 0) AS opening_no_2,
-            COALESCE(cd.opening_balance, sd.opening_balance, 0) AS opening_balance,
-            CASE 
-              WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
-                COALESCE((SELECT SUM(i.reference_no_1) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
-              ELSE COALESCE(sd.no_1, cd.no_1, 0)
-            END AS no_1,
+        cd.notes, cd.payment, cd.date, cd.order_follow_up,
+        COALESCE(cd.opening_no_1, sd.opening_no_1, 0) AS opening_no_1,
+        COALESCE(cd.opening_no_2, sd.opening_no_2, 0) AS opening_no_2,
+        COALESCE(cd.opening_balance, sd.opening_balance, 0) AS opening_balance,
+        ${openingDueDateSelect},
+        CASE 
+          WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
+            COALESCE((SELECT SUM(i.reference_no_1) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
+          ELSE COALESCE(sd.no_1, cd.no_1, 0)
+        END AS no_1,
             CASE 
               WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
                 COALESCE((SELECT SUM(i.reference_no_2) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
