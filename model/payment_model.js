@@ -100,7 +100,7 @@ const Payment = {
     }
   },
   findAll: async () => {
-    const [rows] = await db.query('SELECT * FROM payments');
+    const [rows] = await db.query('SELECT * FROM payments ORDER BY date DESC, id DESC');
     return rows;
   },
   update: async (id, updateData) => {
@@ -417,7 +417,7 @@ const Payment = {
       LEFT JOIN contacts c ON p.contact_id = c.id
       LEFT JOIN accounts a ON p.account_id = a.id
       ${whereClause}
-      ORDER BY p.id DESC
+      ORDER BY p.date DESC, p.id DESC
       LIMIT ? OFFSET ?
     `;
     const [rows] = await db.query(dataQuery, [...queryParams, limit, offset]);

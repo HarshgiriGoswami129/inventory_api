@@ -369,7 +369,7 @@ const Invoice = {
 
   findAll: async () => {
     // This function already uses SELECT *, so it will automatically include 'rate_kg'. No changes needed.
-    const invoicesQuery = 'SELECT * FROM invoices ORDER BY id DESC';
+    const invoicesQuery = 'SELECT * FROM invoices ORDER BY invoice_date DESC, id DESC';
     const [invoices] = await db.query(invoicesQuery);
 
     for (const invoice of invoices) {
@@ -1085,7 +1085,7 @@ const Invoice = {
       FROM invoices i
       LEFT JOIN contacts c ON i.customer_id = c.code
       LEFT JOIN customer_details cd ON c.id = cd.contact_id
-      ORDER BY i.id DESC
+      ORDER BY i.invoice_date DESC, i.id DESC
     `;
     const [rows] = await db.query(query);
     return rows.map(row => {
@@ -1212,7 +1212,7 @@ const Invoice = {
       LEFT JOIN contacts c ON i.customer_id = c.code
       LEFT JOIN customer_details cd ON c.id = cd.contact_id
       ${whereClause}
-      ORDER BY i.id DESC
+      ORDER BY i.invoice_date DESC, i.id DESC
       LIMIT ? OFFSET ?
     `;
     const [rows] = await db.query(dataQuery, [...queryParams, numLimit, offset]);
