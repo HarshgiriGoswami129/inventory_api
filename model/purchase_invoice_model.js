@@ -443,6 +443,7 @@ const PurchaseInvoice = {
         );
 
         // Recalculate supplier balances and FIFO allocation across all PIs
+        const oldSupplierCodeVal = String(invRows[0].code_user || invRows[0].user || '').trim();
         const rawSupplierCode = sanitizedInvoice.code_user || invRows[0].code_user || sanitizedInvoice.user || invRows[0].user || '';
         const supplierCodeVal = String(rawSupplierCode).trim();
         if (supplierCodeVal) {
@@ -451,6 +452,14 @@ const PurchaseInvoice = {
             await recalculateSupplierKGBalances(supplierCodeVal, connection);
           } catch (supplierErr) {
             console.error('Supplier total update error on PI update:', supplierErr.message);
+          }
+        }
+        if (oldSupplierCodeVal && oldSupplierCodeVal !== supplierCodeVal) {
+          try {
+            await recalculateSupplierPIBalances(oldSupplierCodeVal, connection);
+            await recalculateSupplierKGBalances(oldSupplierCodeVal, connection);
+          } catch (oldSupErr) {
+            console.error('Old supplier update error on PI update:', oldSupErr.message);
           }
         }
       }

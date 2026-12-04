@@ -1,4 +1,5 @@
 const db = require('../config/db'); // Assuming you have a db config file
+const { recalculateCustomerBalances } = require('../utils/customer_balance_helper');
 
 const resolveMasterItemCode = async (connection, rawCode) => {
   if (!rawCode) return null;
@@ -71,6 +72,9 @@ const Invoice = {
         return isNaN(num) ? null : num;
       };
 
+      const invoiceItems = Array.isArray(invoiceData.items) ? invoiceData.items : [];
+      const invoiceCartons = Array.isArray(invoiceData.cartons) ? invoiceData.cartons : [];
+
       const refNo1 = toDec(invoiceData.reference_no_1);
       const refNo2 = toDec(invoiceData.reference_no_2);
 
@@ -101,7 +105,7 @@ const Invoice = {
       const newInvoiceId = invoiceResult.insertId;
 
       // 2. Insert invoice_items
-      if (invoiceData.items && invoiceData.items.length > 0) {
+      if (invoiceItems.length > 0) {
         // --- CHANGE: Added 'rate_kg' to the list of fields ---
         const itemFields = [
           'invoice_id', 'item_code', 'item_description', 'item_size', 'item_finish',
@@ -110,7 +114,7 @@ const Invoice = {
           'tmp_wt', 'net_kg', 'box_name', 'shrink_name', 'ld_name'
         ];
         const itemQuery = `INSERT INTO invoice_items (${itemFields.join(', ')}) VALUES ?`;
-        const itemValues = invoiceData.items.map(item => [
+        const itemValues = invoiceItems.map(item => [
           newInvoiceId,
           item.item_code || null,
           item.item_description || null,
@@ -139,10 +143,10 @@ const Invoice = {
       }
 
       // 3. Insert shipping cartons
-      if (invoiceData.cartons && invoiceData.cartons.length > 0) {
+      if (invoiceCartons.length > 0) {
         const cartonFields = ['invoice_id', 'carton_number', 'carton_weight', 'weight_per_ctn'];
         const cartonQuery = `INSERT INTO shipping_cartons (${cartonFields.join(', ')}) VALUES ?`;
-        const cartonValues = invoiceData.cartons.map(carton => [
+        const cartonValues = invoiceCartons.map(carton => [
           newInvoiceId,
           carton.carton_number || null,
           carton.carton_weight || 0,
@@ -152,9 +156,9 @@ const Invoice = {
       }
 
       // 4. Update carton inventory (Unchanged)
-      if (invoiceData.cartons && invoiceData.cartons.length > 0) {
+      if (invoiceCartons.length > 0) {
         const cartonCounts = {};
-        for (const carton of invoiceData.cartons) {
+        for (const carton of invoiceCartons) {
           if (carton.carton_number) {
             cartonCounts[carton.carton_number] = (cartonCounts[carton.carton_number] || 0) + 1;
           }
@@ -170,12 +174,12 @@ const Invoice = {
       }
 
       // 4.1 Update box inventory (subtract total_boxes for each box item)
-      if (invoiceData.items && invoiceData.items.length > 0) {
+      if (invoiceItems.length > 0) {
         const boxCounts = {};
         const shrinkCounts = {};
         const ldCounts = {};
 
-        for (const item of invoiceData.items) {
+        for (const item of invoiceItems) {
           const boxName = item.box_name;
           const shrinkName = item.shrink_name;
           const ldName = item.ld_name;
@@ -224,7 +228,7 @@ const Invoice = {
       }
 
       // 5. Update master stock (PCS & KG) and sales orders, and record stock history
-      for (const item of invoiceData.items) {
+      for (const item of invoiceItems) {
         const { item_code, item_finish, total_pcs, net_kg } = item;
 
         if (!item_code || total_pcs == null) {
@@ -341,61 +345,11 @@ const Invoice = {
         }
       }
 
-      // 6. Update customer total (Unchanged)
-      const { customer_id, grand_total } = invoiceData;
-      if (customer_id && grand_total && grand_total > 0) {
-        const [contactRows] = await connection.query(
-          'SELECT id FROM contacts WHERE code = ? AND type = "Customer" LIMIT 1',
-          [customer_id]
-        );
-        if (contactRows.length > 0) {
-          const contactId = contactRows[0].id;
-          const updateCustomerTotalQuery = `
-            UPDATE customer_details
-            SET total_amount = COALESCE(total_amount, 0) + ?
-            WHERE contact_id = ?
-          `;
-          await connection.query(updateCustomerTotalQuery, [grand_total, contactId]);
-        }
+      // 6. Deterministically recalculate customer total_amount, no_1, no_2 & FIFO remaining_amount
+      const { customer_id } = invoiceData;
+      if (customer_id) {
+        await recalculateCustomerBalances(customer_id, connection);
       }
-
-      // --- NEW: Update customer reference numbers (no_1 and no_2) ---
-      if (customer_id && (refNo1 !== null || refNo2 !== null)) {
-        // Step 1: Find contact ID from contacts table using customer_id
-        const [contactRows] = await connection.query(
-          'SELECT id FROM contacts WHERE code = ? LIMIT 1',
-          [customer_id]
-        );
-
-        if (contactRows.length > 0) {
-          const contactId = contactRows[0].id;
-
-          // Step 2: Update no_1 and no_2 in customer_details table
-          const updateFields = [];
-          const updateValues = [];
-
-          if (refNo1 !== null && !isNaN(refNo1)) {
-            updateFields.push('no_1 = COALESCE(no_1, 0) + ?');
-            updateValues.push(refNo1);
-          }
-
-          if (refNo2 !== null && !isNaN(refNo2)) {
-            updateFields.push('no_2 = COALESCE(no_2, 0) + ?');
-            updateValues.push(refNo2);
-          }
-
-          if (updateFields.length > 0) {
-            updateValues.push(contactId);
-            const updateReferenceQuery = `
-            UPDATE customer_details 
-            SET ${updateFields.join(', ')} 
-            WHERE contact_id = ?
-          `;
-            await connection.query(updateReferenceQuery, updateValues);
-          }
-        }
-      }
-
 
       await connection.commit();
       return { id: newInvoiceId, ...invoiceData };
@@ -887,59 +841,12 @@ const Invoice = {
         }
       }
 
-      // Step 6: Update customer_details with delta changes
+      // Step 6: Deterministically recalculate affected customer balances (total_amount, no_1, no_2 & FIFO remaining_amount)
       if (invoice.customer_id) {
-        const [contactRows] = await connection.query(
-          'SELECT id FROM contacts WHERE code = ? AND type = "Customer" LIMIT 1',
-          [invoice.customer_id]
-        );
-
-        if (contactRows.length > 0) {
-          const contactId = contactRows[0].id;
-          const updateFields = [];
-          const updateValues = [];
-
-          // Calculate delta for grand_total
-          const oldGrandTotal = toNum(invoice.grand_total);
-          const newGrandTotal = toNum(mainInvoiceData.grand_total);
-          const grandTotalDelta = newGrandTotal - oldGrandTotal;
-
-          if (grandTotalDelta !== 0) {
-            updateFields.push('total_amount = COALESCE(total_amount, 0) + ?');
-            updateValues.push(grandTotalDelta);
-          }
-
-          // Calculate delta for reference_no_1
-          const oldRefNo1 = toNum(invoice.reference_no_1);
-          const newRefNo1 = toNum(mainInvoiceData.reference_no_1);
-          const refNo1Delta = newRefNo1 - oldRefNo1;
-
-          if (refNo1Delta !== 0) {
-            updateFields.push('no_1 = COALESCE(no_1, 0) + ?');
-            updateValues.push(refNo1Delta);
-          }
-
-          // Calculate delta for reference_no_2
-          const oldRefNo2 = toNum(invoice.reference_no_2);
-          const newRefNo2 = toNum(mainInvoiceData.reference_no_2);
-          const refNo2Delta = newRefNo2 - oldRefNo2;
-
-          if (refNo2Delta !== 0) {
-            updateFields.push('no_2 = COALESCE(no_2, 0) + ?');
-            updateValues.push(refNo2Delta);
-          }
-
-          // Execute update if there are changes
-          if (updateFields.length > 0) {
-            updateValues.push(contactId);
-            const updateCustomerQuery = `
-              UPDATE customer_details
-              SET ${updateFields.join(', ')}
-              WHERE contact_id = ?
-            `;
-            await connection.query(updateCustomerQuery, updateValues);
-          }
-        }
+        await recalculateCustomerBalances(invoice.customer_id, connection);
+      }
+      if (mainInvoiceData.customer_id && mainInvoiceData.customer_id !== invoice.customer_id) {
+        await recalculateCustomerBalances(mainInvoiceData.customer_id, connection);
       }
 
       await connection.commit();
@@ -1135,34 +1042,14 @@ const Invoice = {
         }
       }
 
-      // 3) Reverse customer totals
-      const customerCode = invoice.customer_id;
-      const grandTotal = parseFloat(invoice.grand_total) || 0;
-      const refNo1 = parseFloat(invoice.reference_no_1) || 0;
-      const refNo2 = parseFloat(invoice.reference_no_2) || 0;
-
-      if (customerCode) {
-        const [contactRows] = await connection.query(
-          'SELECT id FROM contacts WHERE code = ? AND type = "Customer" LIMIT 1',
-          [customerCode]
-        );
-
-        if (contactRows.length > 0) {
-          const contactId = contactRows[0].id;
-          await connection.query(
-            `UPDATE customer_details
-             SET total_amount = COALESCE(total_amount, 0) - ?,
-                 no_1 = COALESCE(no_1, 0) - ?,
-                 no_2 = COALESCE(no_2, 0) - ?
-             WHERE contact_id = ?`,
-            [grandTotal, refNo1, refNo2, contactId]
-          );
-        }
-      }
-
-      // 4) Finally hard delete invoice row (children auto-delete via FK)
+      // 3) Hard delete invoice row (children auto-delete via FK)
       await connection.query('DELETE FROM invoice_items WHERE invoice_id = ?', [id]);
       const [deleteResult] = await connection.query('DELETE FROM invoices WHERE id = ?', [id]);
+
+      // 4) Deterministically recalculate customer totals & remaining_amount FIFO
+      if (invoice.customer_id) {
+        await recalculateCustomerBalances(invoice.customer_id, connection);
+      }
 
       if (shouldManageTransaction) {
         await connection.commit();

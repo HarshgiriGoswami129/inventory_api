@@ -1,36 +1,82 @@
 const { recalculateSupplierPIBalances } = require('../utils/supplier_balance_helper');
+const { recalculateCustomerBalances } = require('../utils/customer_balance_helper');
 const db = require('../config/db');
 
-let accountTypeColumnPromise = null;
-const ensureAccountTypeColumn = async () => {
-  if (!accountTypeColumnPromise) {
-    accountTypeColumnPromise = (async () => {
-      try {
-        const [cols] = await db.query("SHOW COLUMNS FROM receipts LIKE 'account_type'");
-        if (cols && cols.length > 0) return true;
-        await db.query(
+let receiptExtraColsPromise = null;
+const ensureReceiptColumn = async (columnName, alterSql) => {
+  try {
+    const [cols] = await db.query("SHOW COLUMNS FROM receipts LIKE ?", [columnName]);
+    if (cols && cols.length > 0) return true;
+    await db.query(alterSql);
+    return true;
+  } catch (err) {
+    if (
+      err &&
+      (err.code === "ER_DUP_FIELDNAME" ||
+        String(err.message || "").includes("Duplicate column"))
+    ) {
+      return true;
+    }
+    console.warn(`Could not ensure receipts.${columnName} column:`, err.message);
+    return false;
+  }
+};
+
+const ensureReceiptExtraColumns = async () => {
+  if (!receiptExtraColsPromise) {
+    receiptExtraColsPromise = (async () => {
+      const [hasAccountTypeCol, hasLinkedPaymentCol] = await Promise.all([
+        ensureReceiptColumn(
+          "account_type",
           "ALTER TABLE receipts ADD COLUMN account_type VARCHAR(20) DEFAULT NULL AFTER account_id",
-        );
-        return true;
-      } catch (err) {
-        if (
-          err &&
-          (err.code === "ER_DUP_FIELDNAME" ||
-            String(err.message || "").includes("Duplicate column"))
-        ) {
-          return true;
-        }
-        console.warn("Could not ensure receipts.account_type column:", err.message);
-        accountTypeColumnPromise = null;
-        return false;
+        ),
+        ensureReceiptColumn(
+          "linked_payment_id",
+          "ALTER TABLE receipts ADD COLUMN linked_payment_id INT DEFAULT NULL AFTER account_type",
+        ),
+      ]);
+      if (!hasAccountTypeCol || !hasLinkedPaymentCol) {
+        receiptExtraColsPromise = null;
       }
+      return { hasAccountTypeCol, hasLinkedPaymentCol };
     })();
   }
-  return accountTypeColumnPromise;
+  return receiptExtraColsPromise;
+};
+
+const ensureAccountTypeColumn = async () => {
+  const { hasAccountTypeCol } = await ensureReceiptExtraColumns();
+  return hasAccountTypeCol;
+};
+
+const findPairedTransferPayment = async (connection, receipt, hasLinkedPaymentCol) => {
+  if (!receipt) return null;
+  if (hasLinkedPaymentCol && receipt.linked_payment_id) {
+    const [linkedRows] = await connection.query(
+      "SELECT * FROM payments WHERE id = ? LIMIT 1 FOR UPDATE",
+      [receipt.linked_payment_id]
+    );
+    if (linkedRows.length > 0) return linkedRows[0];
+  }
+
+  const amt = parseFloat(receipt.amount) || 0;
+  const [fallbackRows] = await connection.query(
+    `SELECT * FROM payments
+     WHERE account_id IS NULL
+       AND amount = ?
+       AND DATE(date) = DATE(?)
+       AND (
+         (reference IS NOT NULL AND ? IS NOT NULL AND reference = ?)
+         OR ABS(TIMESTAMPDIFF(SECOND, created_at, ?)) <= 5
+       )
+     ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+    [amt, receipt.date, receipt.reference, receipt.reference, receipt.created_at]
+  );
+  return fallbackRows.length > 0 ? fallbackRows[0] : null;
 };
 
 // Best-effort schema check on module load
-ensureAccountTypeColumn().catch(() => {});
+ensureReceiptExtraColumns().catch(() => {});
 
 const Receipt = {
   create: async (receiptData) => {
@@ -91,117 +137,11 @@ const Receipt = {
         user_id || null
       ]);
 
-      // Step 3: Handle customer-related updates
-      if (contact_id && numAmount !== 0 && account_id) {
-        const [contactRows] = await connection.query(
-          'SELECT type FROM contacts WHERE id = ? LIMIT 1',
-          [contact_id]
-        );
-
-        if (contactRows.length > 0 && contactRows[0].type === 'Customer') {
-          // Update customer total_amount (deducts absAmount from customer due)
-          const updateCustomerTotalQuery = `
-          UPDATE customer_details 
-          SET total_amount = COALESCE(total_amount, 0) - ? 
-          WHERE contact_id = ?
-        `;
-          await connection.query(updateCustomerTotalQuery, [absAmount, contact_id]);
-
-          // Get account name to check if it's NO_1 or NO_2
-          const [accountRows] = await connection.query(
-            'SELECT account_name FROM accounts WHERE id = ? LIMIT 1',
-            [account_id]
-          );
-
-          if (accountRows.length > 0) {
-            const accountName = accountRows[0].account_name;
-
-            if (accountName === 'NO_1') {
-              const updateNo1Query = `
-              UPDATE customer_details 
-              SET no_1 = COALESCE(no_1, 0) - ? 
-              WHERE contact_id = ?
-            `;
-              await connection.query(updateNo1Query, [absAmount, contact_id]);
-            } else if (accountName === 'NO_2') {
-              const updateNo2Query = `
-              UPDATE customer_details 
-              SET no_2 = COALESCE(no_2, 0) - ? 
-              WHERE contact_id = ?
-            `;
-              await connection.query(updateNo2Query, [absAmount, contact_id]);
-            }
-          }
-        }
-      }
-
-      // Step 4: OPENING DUE & INVOICE CASCADING SETTLEMENT LOGIC
-      if ((customer_id || contact_id) && numAmount !== 0) {
-        let remainingAmount = absAmount;
-
-        // Resolve customer code
-        let customerCode = customer_id;
-        if (!customerCode && contact_id) {
-          const [cRows] = await connection.query('SELECT code FROM contacts WHERE id = ? LIMIT 1', [contact_id]);
-          if (cRows.length > 0) customerCode = cRows[0].code;
-        }
-
-        if (customerCode) {
-          // Get customer total balance before this receipt (Step 3 already subtracted amount)
-          const [cDetailRows] = await connection.query(
-            'SELECT cd.total_amount FROM contacts c LEFT JOIN customer_details cd ON c.id = cd.contact_id WHERE c.code = ? LIMIT 1',
-            [customerCode]
-          );
-          const currentTotal = parseFloat(cDetailRows[0]?.total_amount) || 0;
-          const previousTotal = currentTotal + absAmount;
-
-          // Get total remaining balance on all unpaid invoices
-          const [invSumRows] = await connection.query(
-            'SELECT COALESCE(SUM(remaining_amount), 0) AS total_inv_due FROM invoices WHERE customer_id = ? AND remaining_amount > 0',
-            [customerCode]
-          );
-          const totalInvoiceDue = parseFloat(invSumRows[0]?.total_inv_due) || 0;
-
-          // Unsettled Opening Due is the portion of customer balance not covered by invoices
-          const unsettledOpeningDue = Math.max(0, previousTotal - totalInvoiceDue);
-
-          // 1. Settle Opening Due FIRST
-          if (unsettledOpeningDue > 0) {
-            const openingSettled = Math.min(remainingAmount, unsettledOpeningDue);
-            remainingAmount -= openingSettled;
-          }
-
-          // 2. Only remaining payment amount goes to invoices in FIFO order (oldest first)
-          if (remainingAmount > 0) {
-            const [invoices] = await connection.query(
-              `SELECT id, remaining_amount 
-               FROM invoices 
-               WHERE customer_id = ? AND remaining_amount > 0 
-               ORDER BY invoice_date ASC, id ASC`,
-              [customerCode]
-            );
-
-            for (const invoice of invoices) {
-              if (remainingAmount <= 0) break;
-
-              const invoiceRemaining = parseFloat(invoice.remaining_amount);
-
-              if (remainingAmount >= invoiceRemaining) {
-                await connection.query(
-                  'UPDATE invoices SET remaining_amount = 0 WHERE id = ?',
-                  [invoice.id]
-                );
-                remainingAmount -= invoiceRemaining;
-              } else {
-                await connection.query(
-                  'UPDATE invoices SET remaining_amount = remaining_amount - ? WHERE id = ?',
-                  [remainingAmount, invoice.id]
-                );
-                remainingAmount = 0;
-              }
-            }
-          }
-        }
+      // Step 3 & 4: Deterministically recalculate customer balances (total_amount, no_1, no_2)
+      // and FIFO invoice remaining_amount (opening due first, then invoices chronologically)
+      const customerIdentifier = contact_id || customer_id;
+      if (customerIdentifier && numAmount !== 0) {
+        await recalculateCustomerBalances(customerIdentifier, connection);
       }
 
       await connection.commit();
@@ -219,28 +159,129 @@ const Receipt = {
     return rows;
   },
   update: async (id, updateData) => {
+    const hasAccountTypeCol = await ensureAccountTypeColumn();
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
 
-      // Build dynamic SET clause
+      // 1. Lock and load existing receipt so we can reverse account & customer effects
+      const [existingRows] = await connection.query(
+        'SELECT * FROM receipts WHERE id = ? LIMIT 1 FOR UPDATE',
+        [id]
+      );
+      if (existingRows.length === 0) {
+        throw new Error('Receipt not found');
+      }
+      const existing = existingRows[0];
+      const oldAmount = parseFloat(existing.amount) || 0;
+      const oldContactId = existing.contact_id;
+      const oldAccountId = existing.account_id;
+
+      // 2. Reverse old account balance & remove old account_history entry
+      if (oldAccountId && oldAmount !== 0) {
+        await connection.query(
+          'UPDATE accounts SET balance = balance - ? WHERE id = ?',
+          [oldAmount, oldAccountId]
+        );
+      }
+      await connection.query('DELETE FROM account_history WHERE receipt_id = ?', [id]);
+
+      // 3. Build whitelisted UPDATE SET clause for receipts
+      const validReceiptColumns = new Set([
+        'date', 'amount', 'contact_id', 'account_id',
+        ...(hasAccountTypeCol ? ['account_type'] : []),
+        'description', 'reference', 'note', 'image_url', 'user_id'
+      ]);
+
       const fields = [];
       const values = [];
-      for (const [key, value] of Object.entries(updateData)) {
-        if (key !== 'id' && value !== undefined) {
-          fields.push(`${key} = ?`);
-          values.push(value);
+      for (const [key, rawValue] of Object.entries(updateData)) {
+        if (!validReceiptColumns.has(key) || rawValue === undefined) continue;
+        let val = rawValue;
+        if (key === 'account_id' || key === 'contact_id') {
+          val = val === '' || val === null ? null : parseInt(val, 10);
+          if (Number.isNaN(val)) val = null;
+        } else if (key === 'amount') {
+          val = parseFloat(val) || 0;
+        } else if (key === 'account_type') {
+          const upper = String(val || '').toUpperCase().trim();
+          val = upper === 'NO_1' || upper === 'NO_2' ? upper : null;
         }
+        fields.push(`${key} = ?`);
+        values.push(val);
       }
-      values.push(id);
 
-      const updateQuery = `UPDATE receipts SET ${fields.join(', ')} WHERE id = ?`;
-      await connection.query(updateQuery, values);
+      if (fields.length > 0) {
+        values.push(id);
+        await connection.query(`UPDATE receipts SET ${fields.join(', ')} WHERE id = ?`, values);
+      }
 
-      const [rows] = await connection.query('SELECT * FROM receipts WHERE id = ?', [id]);
+      const [rows] = await connection.query('SELECT * FROM receipts WHERE id = ? LIMIT 1', [id]);
+      const updated = rows[0];
+
+      // 4. Re-apply new account balance & re-insert account_history
+      const newAmount = parseFloat(updated.amount) || 0;
+      const newContactId = updated.contact_id;
+      const newAccountId = updated.account_id;
+
+      if (newAccountId) {
+        await connection.query(
+          'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+          [newAmount, newAccountId]
+        );
+        const [accRows] = await connection.query(
+          'SELECT balance FROM accounts WHERE id = ? LIMIT 1',
+          [newAccountId]
+        );
+        const balanceAfter = accRows[0]?.balance || 0;
+
+        let contactName = null;
+        let contactType = null;
+        if (newContactId) {
+          const [cRows] = await connection.query(
+            'SELECT contact_name, type FROM contacts WHERE id = ? LIMIT 1',
+            [newContactId]
+          );
+          if (cRows.length > 0) {
+            contactName = cRows[0].contact_name;
+            contactType = cRows[0].type;
+          }
+        }
+
+        const isNegative = newAmount < 0;
+        const absAmount = Math.abs(newAmount);
+        await connection.query(
+          `INSERT INTO account_history
+           (account_id, transaction_type, amount, contact_id, contact_name, contact_type,
+            date, description, reference, receipt_id, balance_after, user_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            newAccountId,
+            isNegative ? 'DEBIT' : 'CREDIT',
+            absAmount,
+            newContactId || null,
+            contactName,
+            contactType,
+            updated.date,
+            updated.description || null,
+            updated.reference || null,
+            id,
+            balanceAfter,
+            updated.user_id || null
+          ]
+        );
+      }
+
+      // 5. Recalculate affected customers deterministically
+      if (oldContactId) {
+        await recalculateCustomerBalances(oldContactId, connection);
+      }
+      if (newContactId && Number(newContactId) !== Number(oldContactId)) {
+        await recalculateCustomerBalances(newContactId, connection);
+      }
+
       await connection.commit();
-
-      return rows[0];
+      return updated;
     } catch (error) {
       await connection.rollback();
       throw error;
@@ -250,51 +291,48 @@ const Receipt = {
   },
 
   delete: async (id) => {
+    const { hasLinkedPaymentCol } = await ensureReceiptExtraColumns();
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
 
       // Retrieve receipt details to reverse balances
       const [receiptRows] = await connection.query('SELECT * FROM receipts WHERE id = ? LIMIT 1 FOR UPDATE', [id]);
+      const deletedContactId = receiptRows.length > 0 ? receiptRows[0].contact_id : null;
+      let pairedSupplierId = null;
+
       if (receiptRows.length > 0) {
         const receipt = receiptRows[0];
         const numAmount = parseFloat(receipt.amount) || 0;
-        const absAmount = Math.abs(numAmount);
 
         // Reverse account balance (subtract what was added, i.e., - numAmount)
         if (receipt.account_id) {
           await connection.query('UPDATE accounts SET balance = balance - ? WHERE id = ?', [numAmount, receipt.account_id]);
+        } else {
+          // Direct supplier transfer: remove paired payment row too so supplier ledger stays synced
+          const pairedPayment = await findPairedTransferPayment(connection, receipt, hasLinkedPaymentCol);
+          if (pairedPayment) {
+            pairedSupplierId = pairedPayment.contact_id;
+            await connection.query('DELETE FROM payments WHERE id = ?', [pairedPayment.id]);
+          }
         }
 
         // Delete from account_history
         await connection.query('DELETE FROM account_history WHERE receipt_id = ?', [id]);
-
-        // Reverse customer_details
-        if (receipt.contact_id && numAmount !== 0) {
-          const [contactRows] = await connection.query('SELECT type FROM contacts WHERE id = ? LIMIT 1', [receipt.contact_id]);
-          if (contactRows.length > 0 && contactRows[0].type === 'Customer') {
-            await connection.query('UPDATE customer_details SET total_amount = COALESCE(total_amount, 0) + ? WHERE contact_id = ?', [absAmount, receipt.contact_id]);
-
-            if (receipt.account_id) {
-              const [accountRows] = await connection.query('SELECT account_name FROM accounts WHERE id = ? LIMIT 1', [receipt.account_id]);
-              if (accountRows.length > 0) {
-                const accName = accountRows[0].account_name;
-                if (accName === 'NO_1') {
-                  await connection.query('UPDATE customer_details SET no_1 = COALESCE(no_1, 0) + ? WHERE contact_id = ?', [absAmount, receipt.contact_id]);
-                } else if (accName === 'NO_2') {
-                  await connection.query('UPDATE customer_details SET no_2 = COALESCE(no_2, 0) + ? WHERE contact_id = ?', [absAmount, receipt.contact_id]);
-                }
-              }
-            } else if (receipt.account_type === 'NO_1') {
-              await connection.query('UPDATE customer_details SET no_1 = COALESCE(no_1, 0) + ? WHERE contact_id = ?', [absAmount, receipt.contact_id]);
-            } else if (receipt.account_type === 'NO_2') {
-              await connection.query('UPDATE customer_details SET no_2 = COALESCE(no_2, 0) + ? WHERE contact_id = ?', [absAmount, receipt.contact_id]);
-            }
-          }
-        }
       }
 
       const [result] = await connection.query('DELETE FROM receipts WHERE id = ?', [id]);
+
+      if (deletedContactId) {
+        await recalculateCustomerBalances(deletedContactId, connection);
+      }
+      if (pairedSupplierId) {
+        try {
+          await recalculateSupplierPIBalances(pairedSupplierId, connection);
+        } catch (sErr) {
+          console.error('Error recalculating supplier balance on direct transfer delete:', sErr.message);
+        }
+      }
 
       await connection.commit();
       return result.affectedRows;
@@ -361,6 +399,8 @@ const Receipt = {
         await connection.query('DELETE FROM invoices WHERE customer_id = ?', [contactCode]);
       }
 
+      await recalculateCustomerBalances(contactId, connection);
+
       await connection.commit();
       return {
         deletedCount: deletedReceipts,
@@ -378,6 +418,7 @@ const Receipt = {
 
   // Paginated search with multi-term support
   findAllPaginated: async ({ page = 1, limit = 10, search = '', contact_id = null }) => {
+    const { hasLinkedPaymentCol } = await ensureReceiptExtraColumns();
     const offset = (page - 1) * limit;
 
     let whereConditions = [];
@@ -430,36 +471,45 @@ const Receipt = {
     const [countResult] = await db.query(countQuery, queryParams);
     const total = countResult[0].total;
 
-    const dataQuery = `
-      SELECT r.*, c.contact_name, c.code as contact_code, a.account_name,
-        CASE WHEN r.account_id IS NULL THEN 1 ELSE 0 END as is_direct_supplier,
-        (
-          SELECT p.contact_id 
-          FROM payments p 
-          WHERE p.account_id IS NULL 
-            AND p.amount = r.amount 
-            AND (
-              (p.reference IS NOT NULL AND r.reference IS NOT NULL AND p.reference = r.reference)
-              OR ABS(TIMESTAMPDIFF(SECOND, p.created_at, r.created_at)) <= 120
-              OR DATE(p.date) = DATE(r.date)
-            )
-          ORDER BY p.id DESC LIMIT 1
-        ) as transfer_supplier_id,
-        (
-          SELECT sup.contact_name 
-          FROM contacts sup 
-          WHERE sup.id = (
-            SELECT p.contact_id 
-            FROM payments p 
-            WHERE p.account_id IS NULL 
-              AND p.amount = r.amount 
+    const pairedPaymentSubquery = hasLinkedPaymentCol
+      ? `COALESCE(
+          (SELECT p.contact_id FROM payments p WHERE p.id = r.linked_payment_id LIMIT 1),
+          (
+            SELECT p.contact_id
+            FROM payments p
+            WHERE r.account_id IS NULL
+              AND p.account_id IS NULL
+              AND p.amount = r.amount
+              AND DATE(p.date) = DATE(r.date)
               AND (
                 (p.reference IS NOT NULL AND r.reference IS NOT NULL AND p.reference = r.reference)
-                OR ABS(TIMESTAMPDIFF(SECOND, p.created_at, r.created_at)) <= 120
-                OR DATE(p.date) = DATE(r.date)
+                OR ABS(TIMESTAMPDIFF(SECOND, p.created_at, r.created_at)) <= 5
               )
             ORDER BY p.id DESC LIMIT 1
           )
+        )`
+      : `(
+          SELECT p.contact_id
+          FROM payments p
+          WHERE r.account_id IS NULL
+            AND p.account_id IS NULL
+            AND p.amount = r.amount
+            AND DATE(p.date) = DATE(r.date)
+            AND (
+              (p.reference IS NOT NULL AND r.reference IS NOT NULL AND p.reference = r.reference)
+              OR ABS(TIMESTAMPDIFF(SECOND, p.created_at, r.created_at)) <= 5
+            )
+          ORDER BY p.id DESC LIMIT 1
+        )`;
+
+    const dataQuery = `
+      SELECT r.*, c.contact_name, c.code as contact_code, a.account_name,
+        CASE WHEN r.account_id IS NULL THEN 1 ELSE 0 END as is_direct_supplier,
+        (${pairedPaymentSubquery}) as transfer_supplier_id,
+        (
+          SELECT sup.contact_name
+          FROM contacts sup
+          WHERE sup.id = (${pairedPaymentSubquery})
         ) as transfer_supplier_name
       FROM receipts r
       LEFT JOIN contacts c ON r.contact_id = c.id
@@ -482,7 +532,7 @@ const Receipt = {
   },
 
   createDirectSupplierTransfer: async (transferData) => {
-    const hasAccountTypeCol = await ensureAccountTypeColumn();
+    const { hasAccountTypeCol, hasLinkedPaymentCol } = await ensureReceiptExtraColumns();
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
@@ -587,30 +637,15 @@ const Receipt = {
         user_id || null,
       ]);
 
-      // Step 3: Update customer_details total_amount
-      await connection.query(
-        `UPDATE customer_details 
-         SET total_amount = COALESCE(total_amount, 0) - ? 
-         WHERE contact_id = ?`,
-        [transferAmount, customer_id]
-      );
-
-      // Optional: deduct from NO_1 or NO_2 if specified
-      if (account_type === "NO_1") {
+      if (hasLinkedPaymentCol && paymentResult.insertId) {
         await connection.query(
-          `UPDATE customer_details 
-           SET no_1 = COALESCE(no_1, 0) - ? 
-           WHERE contact_id = ?`,
-          [transferAmount, customer_id]
-        );
-      } else if (account_type === "NO_2") {
-        await connection.query(
-          `UPDATE customer_details 
-           SET no_2 = COALESCE(no_2, 0) - ? 
-           WHERE contact_id = ?`,
-          [transferAmount, customer_id]
+          "UPDATE receipts SET linked_payment_id = ? WHERE id = ?",
+          [paymentResult.insertId, receiptResult.insertId]
         );
       }
+
+      // Step 3: Recalculate customer balance (total_amount, no_1, no_2 & FIFO remaining_amount)
+      await recalculateCustomerBalances(customer_id, connection);
 
       // Step 4 & 5: Recalculate supplier balance and FIFO settle purchase invoices
       try {
@@ -641,7 +676,7 @@ const Receipt = {
   },
 
   updateDirectSupplierTransfer: async (id, transferData) => {
-    const hasAccountTypeCol = await ensureAccountTypeColumn();
+    const { hasAccountTypeCol, hasLinkedPaymentCol } = await ensureReceiptExtraColumns();
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
@@ -681,46 +716,11 @@ const Receipt = {
       const oldAmount = parseFloat(existingReceipt.amount) || 0;
       const oldCustomerId = existingReceipt.contact_id;
 
-      // Step 2: Find paired payment for this transfer
-      const [existingPaymentRows] = await connection.query(
-        `SELECT * FROM payments 
-         WHERE account_id IS NULL 
-           AND (
-             (reference IS NOT NULL AND ? IS NOT NULL AND reference = ?)
-             OR ABS(TIMESTAMPDIFF(SECOND, created_at, ?)) <= 120
-             OR (amount = ? AND DATE(date) = DATE(?))
-           )
-         ORDER BY id DESC LIMIT 1 FOR UPDATE`,
-        [existingReceipt.reference, existingReceipt.reference, existingReceipt.created_at, oldAmount, existingReceipt.date]
-      );
-      const existingPayment = existingPaymentRows.length > 0 ? existingPaymentRows[0] : null;
+      // Step 2: Find paired payment for this transfer (prefer exact linked_payment_id)
+      const existingPayment = await findPairedTransferPayment(connection, existingReceipt, hasLinkedPaymentCol);
       const oldSupplierId = existingPayment ? existingPayment.contact_id : null;
 
-      // Step 3: Reverse previous customer & supplier balance adjustments
-      if (oldCustomerId) {
-        await connection.query(
-          `UPDATE customer_details 
-           SET total_amount = COALESCE(total_amount, 0) + ? 
-           WHERE contact_id = ?`,
-          [oldAmount, oldCustomerId]
-        );
-        if (existingReceipt.account_type === "NO_1") {
-          await connection.query(
-            `UPDATE customer_details 
-             SET no_1 = COALESCE(no_1, 0) + ? 
-             WHERE contact_id = ?`,
-            [oldAmount, oldCustomerId]
-          );
-        } else if (existingReceipt.account_type === "NO_2") {
-          await connection.query(
-            `UPDATE customer_details 
-             SET no_2 = COALESCE(no_2, 0) + ? 
-             WHERE contact_id = ?`,
-            [oldAmount, oldCustomerId]
-          );
-        }
-      }
-
+      // Step 3: Reverse supplier balance adjustment if needed
       if (oldSupplierId) {
         await connection.query(
           `UPDATE supplier_details 
@@ -794,28 +794,17 @@ const Receipt = {
         paymentId = newPaymentResult.insertId;
       }
 
-      // Step 7: Apply new customer deduction
-      await connection.query(
-        `UPDATE customer_details 
-         SET total_amount = COALESCE(total_amount, 0) - ? 
-         WHERE contact_id = ?`,
-        [newTransferAmount, customer_id]
-      );
+      if (hasLinkedPaymentCol && paymentId) {
+        await connection.query(
+          "UPDATE receipts SET linked_payment_id = ? WHERE id = ?",
+          [paymentId, id]
+        );
+      }
 
-      if (account_type === "NO_1") {
-        await connection.query(
-          `UPDATE customer_details 
-           SET no_1 = COALESCE(no_1, 0) - ? 
-           WHERE contact_id = ?`,
-          [newTransferAmount, customer_id]
-        );
-      } else if (account_type === "NO_2") {
-        await connection.query(
-          `UPDATE customer_details 
-           SET no_2 = COALESCE(no_2, 0) - ? 
-           WHERE contact_id = ?`,
-          [newTransferAmount, customer_id]
-        );
+      // Step 7: Deterministically recalculate affected customer balances
+      await recalculateCustomerBalances(customer_id, connection);
+      if (oldCustomerId && Number(oldCustomerId) !== Number(customer_id)) {
+        await recalculateCustomerBalances(oldCustomerId, connection);
       }
 
       // Step 8: Recalculate supplier balances

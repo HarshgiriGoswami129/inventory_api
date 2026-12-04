@@ -1,5 +1,6 @@
 const db = require('../config/db');
-const { recalculateSupplierKGBalances } = require('../utils/supplier_balance_helper');
+const { recalculateSupplierKGBalances, recalculateSupplierPIBalances } = require('../utils/supplier_balance_helper');
+const { recalculateCustomerBalances } = require('../utils/customer_balance_helper');
 
 const sanitizeDate = (val) => {
   if (val === undefined || val === null || val === '') return null;
@@ -16,7 +17,8 @@ const validCustomerDetailColumns = new Set([
   'credit_period', 'billing_address', 'delivery_address', 'gstin', 'pan',
   'place_of_supply', 'reverse_charge', 'type_of_registration', 'total_amount',
   'notes', 'payment', 'date', 'order_follow_up', 'no_1', 'no_2', 'category_type',
-  'opening_no_1', 'opening_no_2', 'opening_balance', 'opening_due_date'
+  'opening_no_1', 'opening_no_2', 'opening_balance', 'opening_due_date',
+  'transport', 'flies', 'b2b', 'sales_type'
 ]);
 
 const validSupplierDetailColumns = new Set([
@@ -26,7 +28,9 @@ const validSupplierDetailColumns = new Set([
   'material_type', 'opening_net_kg', 'total_net_kg'
 ]);
 
-let openingDueDateColPromise = null;
+const CUSTOMER_TEXT_EXTRA_COLS = ['transport', 'flies', 'b2b', 'sales_type'];
+
+let contactExtraColPromise = null;
 const ensureTableColumn = async (tableName, columnName, alterSql) => {
   try {
     const [cols] = await db.query(`SHOW COLUMNS FROM ${tableName} LIKE ?`, [columnName]);
@@ -42,10 +46,18 @@ const ensureTableColumn = async (tableName, columnName, alterSql) => {
   }
 };
 
-const ensureOpeningDueDateColumns = async () => {
-  if (!openingDueDateColPromise) {
-    openingDueDateColPromise = (async () => {
-      const [customerHasOpeningDueDate, supplierHasOpeningDueDate] = await Promise.all([
+const ensureContactExtraColumns = async () => {
+  if (!contactExtraColPromise) {
+    contactExtraColPromise = (async () => {
+      const [
+        customerHasOpeningDueDate,
+        supplierHasOpeningDueDate,
+        receiptsHasAccountType,
+        transport,
+        flies,
+        b2b,
+        sales_type,
+      ] = await Promise.all([
         ensureTableColumn(
           'customer_details',
           'opening_due_date',
@@ -56,35 +68,128 @@ const ensureOpeningDueDateColumns = async () => {
           'opening_due_date',
           'ALTER TABLE supplier_details ADD COLUMN opening_due_date DATE DEFAULT NULL AFTER opening_balance'
         ),
+        ensureTableColumn(
+          'receipts',
+          'account_type',
+          'ALTER TABLE receipts ADD COLUMN account_type VARCHAR(20) DEFAULT NULL AFTER account_id'
+        ),
+        ...CUSTOMER_TEXT_EXTRA_COLS.map((col) =>
+          ensureTableColumn(
+            'customer_details',
+            col,
+            `ALTER TABLE customer_details ADD COLUMN ${col} VARCHAR(255) DEFAULT NULL`
+          )
+        ),
       ]);
-      if (!customerHasOpeningDueDate || !supplierHasOpeningDueDate) {
-        openingDueDateColPromise = null;
+
+      const customerExtraCols = { transport, flies, b2b, sales_type };
+      const allReady =
+        customerHasOpeningDueDate &&
+        supplierHasOpeningDueDate &&
+        receiptsHasAccountType &&
+        CUSTOMER_TEXT_EXTRA_COLS.every((col) => customerExtraCols[col]);
+      if (!allReady) {
+        contactExtraColPromise = null;
       }
-      return { customerHasOpeningDueDate, supplierHasOpeningDueDate };
+      return { customerHasOpeningDueDate, supplierHasOpeningDueDate, receiptsHasAccountType, customerExtraCols };
     })();
   }
-  return openingDueDateColPromise;
+  return contactExtraColPromise;
 };
 
-const getOpeningDueDateSelectSql = ({ customerHasOpeningDueDate, supplierHasOpeningDueDate }) => {
-  if (customerHasOpeningDueDate && supplierHasOpeningDueDate) {
-    return "COALESCE(DATE_FORMAT(cd.opening_due_date, '%Y-%m-%d'), DATE_FORMAT(sd.opening_due_date, '%Y-%m-%d')) AS opening_due_date";
-  }
-  if (customerHasOpeningDueDate) {
-    return "DATE_FORMAT(cd.opening_due_date, '%Y-%m-%d') AS opening_due_date";
-  }
-  if (supplierHasOpeningDueDate) {
-    return "DATE_FORMAT(sd.opening_due_date, '%Y-%m-%d') AS opening_due_date";
-  }
-  return 'NULL AS opening_due_date';
+const getCustomerLedgerTotalSql = () => `
+            CASE 
+              WHEN c.type = 'Customer' THEN 
+                ROUND(
+                  COALESCE(cd.opening_balance, COALESCE(cd.opening_no_1, 0) + COALESCE(cd.opening_no_2, 0), 0)
+                  + COALESCE((SELECT SUM(COALESCE(i.grand_total, 0)) FROM invoices i WHERE i.customer_id = c.code), 0)
+                  - COALESCE((SELECT SUM(ABS(COALESCE(r.amount, 0))) FROM receipts r WHERE r.contact_id = c.id), 0),
+                  2
+                )
+              ELSE COALESCE(sd.total_amount, 0)
+            END AS total_amount`;
+
+const getCustomerLedgerSplitSql = ({ receiptsHasAccountType } = {}) => {
+  const accountTypeExpr = receiptsHasAccountType
+    ? "UPPER(TRIM(COALESCE(r.account_type, '')))"
+    : "''";
+  const isNo1Cond = `(
+    ${accountTypeExpr} = 'NO_1'
+    OR r.account_id = 1
+    OR UPPER(COALESCE(a.account_name, '')) LIKE '%NO_1%'
+    OR UPPER(COALESCE(a.account_name, '')) LIKE '%NO 1%'
+    OR UPPER(COALESCE(a.account_name, '')) LIKE '%NO.1%'
+    OR UPPER(COALESCE(a.account_name, '')) LIKE '%NO1%'
+  )`;
+  const isNo2Cond = `(
+    ${accountTypeExpr} = 'NO_2'
+    OR r.account_id = 2
+    OR UPPER(COALESCE(a.account_name, '')) LIKE '%NO_2%'
+    OR UPPER(COALESCE(a.account_name, '')) LIKE '%NO 2%'
+    OR UPPER(COALESCE(a.account_name, '')) LIKE '%NO.2%'
+    OR UPPER(COALESCE(a.account_name, '')) LIKE '%NO2%'
+  )`;
+
+  return `
+            CASE
+              WHEN c.type = 'Customer' THEN
+                ROUND(
+                  COALESCE(cd.opening_no_1, 0)
+                  + COALESCE((SELECT SUM(COALESCE(i.reference_no_1, 0)) FROM invoices i WHERE i.customer_id = c.code), 0)
+                  - COALESCE((
+                      SELECT SUM(ABS(COALESCE(r.amount, 0)))
+                      FROM receipts r
+                      LEFT JOIN accounts a ON r.account_id = a.id
+                      WHERE r.contact_id = c.id AND ${isNo1Cond}
+                    ), 0),
+                  2
+                )
+              ELSE COALESCE(sd.no_1, 0)
+            END AS no_1,
+            CASE
+              WHEN c.type = 'Customer' THEN
+                ROUND(
+                  COALESCE(cd.opening_no_2, 0)
+                  + COALESCE((SELECT SUM(COALESCE(i.reference_no_2, 0)) FROM invoices i WHERE i.customer_id = c.code), 0)
+                  - COALESCE((
+                      SELECT SUM(ABS(COALESCE(r.amount, 0)))
+                      FROM receipts r
+                      LEFT JOIN accounts a ON r.account_id = a.id
+                      WHERE r.contact_id = c.id AND NOT ${isNo1Cond} AND ${isNo2Cond}
+                    ), 0),
+                  2
+                )
+              ELSE COALESCE(sd.no_2, 0)
+            END AS no_2`;
 };
 
-ensureOpeningDueDateColumns().catch(() => {});
+const getOpeningDueDateSelectSql = ({
+  customerHasOpeningDueDate,
+  supplierHasOpeningDueDate,
+  customerExtraCols = {},
+}) => {
+  const openingDateSql =
+    customerHasOpeningDueDate && supplierHasOpeningDueDate
+      ? "COALESCE(DATE_FORMAT(cd.opening_due_date, '%Y-%m-%d'), DATE_FORMAT(sd.opening_due_date, '%Y-%m-%d')) AS opening_due_date"
+      : customerHasOpeningDueDate
+      ? "DATE_FORMAT(cd.opening_due_date, '%Y-%m-%d') AS opening_due_date"
+      : supplierHasOpeningDueDate
+      ? "DATE_FORMAT(sd.opening_due_date, '%Y-%m-%d') AS opening_due_date"
+      : 'NULL AS opening_due_date';
+
+  const textExtraSql = CUSTOMER_TEXT_EXTRA_COLS.map((col) =>
+    customerExtraCols[col] ? `cd.${col} AS ${col}` : `NULL AS ${col}`
+  ).join(', ');
+
+  return `${openingDateSql}, ${textExtraSql}`;
+};
+
+ensureContactExtraColumns().catch(() => {});
 
 const Contact = {
   // --- REWRITTEN create function ---
   create: async (contactData) => {
-    const { customerHasOpeningDueDate, supplierHasOpeningDueDate } = await ensureOpeningDueDateColumns();
+    const { customerHasOpeningDueDate, supplierHasOpeningDueDate, customerExtraCols } = await ensureContactExtraColumns();
     const { type, ...baseData } = contactData;
     const connection = await db.getConnection();
 
@@ -104,7 +209,8 @@ const Contact = {
           credit_period, billing_address, delivery_address, gstin, pan,
           place_of_supply, reverse_charge, type_of_registration, total_amount,
           // ADD these new fields
-          notes, payment, date, order_follow_up, no_1, no_2, opening_due_date
+          notes, payment, date, order_follow_up, no_1, no_2, opening_due_date,
+          transport, flies, b2b, sales_type
         } = baseData.details || {};
 
         // Update the INSERT query
@@ -113,18 +219,28 @@ const Contact = {
         const opBal = baseData.details?.opening_balance !== undefined && baseData.details?.opening_balance !== "" ? (parseFloat(baseData.details.opening_balance) || 0) : (total_amount !== undefined && total_amount !== "" ? (parseFloat(total_amount) || 0) : (opNo1 + opNo2));
         const opDueDate = sanitizeDate(opening_due_date ?? baseData.opening_due_date);
 
+        const extraColValues = {
+          transport: (transport ?? baseData.transport ?? '') || null,
+          flies: (flies ?? baseData.flies ?? '') || null,
+          b2b: (b2b ?? baseData.b2b ?? '') || null,
+          sales_type: (sales_type ?? baseData.sales_type ?? '') || null,
+        };
+        const enabledExtraCols = CUSTOMER_TEXT_EXTRA_COLS.filter((col) => customerExtraCols[col]);
+
         const customerCols = [
           'contact_id', 'credit_period', 'billing_address', 'delivery_address', 'gstin', 'pan',
           'place_of_supply', 'reverse_charge', 'type_of_registration', 'total_amount',
           'notes', 'payment', 'date', 'order_follow_up', 'no_1', 'no_2', 'opening_no_1', 'opening_no_2', 'opening_balance',
-          ...(customerHasOpeningDueDate ? ['opening_due_date'] : [])
+          ...(customerHasOpeningDueDate ? ['opening_due_date'] : []),
+          ...enabledExtraCols,
         ];
         const customerVals = [
           contactId, credit_period, billing_address, delivery_address, gstin, pan,
           place_of_supply, reverse_charge, type_of_registration, total_amount !== undefined && total_amount !== "" ? total_amount : opBal,
           notes, payment, sanitizeDate(date), order_follow_up, no_1 !== undefined && no_1 !== "" ? no_1 : opNo1, no_2 !== undefined && no_2 !== "" ? no_2 : opNo2,
           opNo1, opNo2, opBal,
-          ...(customerHasOpeningDueDate ? [opDueDate] : [])
+          ...(customerHasOpeningDueDate ? [opDueDate] : []),
+          ...enabledExtraCols.map((col) => extraColValues[col]),
         ];
         const customerQuery = `INSERT INTO customer_details (${customerCols.join(', ')}) VALUES (${customerCols.map(() => '?').join(', ')})`;
 
@@ -179,36 +295,22 @@ const Contact = {
 
   // --- Find by ID function ---
   findById: async (id) => {
-    const colState = await ensureOpeningDueDateColumns();
+    const colState = await ensureContactExtraColumns();
     const openingDueDateSelect = getOpeningDueDateSelectSql(colState);
+    const totalAmountSql = getCustomerLedgerTotalSql();
+    const splitSql = getCustomerLedgerSplitSql(colState);
     const query = `
         SELECT
             c.*,
             cd.credit_period, cd.billing_address, cd.delivery_address, cd.gstin, cd.pan, 
             cd.place_of_supply, cd.reverse_charge, cd.type_of_registration,
-            CASE 
-              WHEN c.type = 'Customer' THEN 
-                GREATEST(
-                  COALESCE(cd.total_amount, 0),
-                  COALESCE((SELECT SUM(i.remaining_amount) FROM invoices i WHERE i.customer_id = c.code), 0)
-                )
-              ELSE COALESCE(sd.total_amount, 0)
-            END AS total_amount,
+            ${totalAmountSql},
             cd.notes, cd.payment, cd.date, cd.order_follow_up,
             COALESCE(cd.opening_no_1, sd.opening_no_1, 0) AS opening_no_1,
             COALESCE(cd.opening_no_2, sd.opening_no_2, 0) AS opening_no_2,
             COALESCE(cd.opening_balance, sd.opening_balance, 0) AS opening_balance,
             ${openingDueDateSelect},
-            CASE 
-              WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
-                COALESCE((SELECT SUM(i.reference_no_1) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
-              ELSE COALESCE(sd.no_1, cd.no_1, 0)
-            END AS no_1,
-            CASE 
-              WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
-                COALESCE((SELECT SUM(i.reference_no_2) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
-              ELSE COALESCE(sd.no_2, cd.no_2, 0)
-            END AS no_2,
+            ${splitSql},
             sd.credit_limit, sd.division, sd.due_date, sd.payment_status, sd.note, sd.note_date,
             sd.material_type, sd.opening_net_kg, sd.total_net_kg,
             COALESCE(
@@ -233,36 +335,22 @@ const Contact = {
 
   // --- REWRITTEN findAll function ---
   findAll: async () => {
-    const colState = await ensureOpeningDueDateColumns();
+    const colState = await ensureContactExtraColumns();
     const openingDueDateSelect = getOpeningDueDateSelectSql(colState);
+    const totalAmountSql = getCustomerLedgerTotalSql();
+    const splitSql = getCustomerLedgerSplitSql(colState);
     const query = `
         SELECT
             c.*,
             cd.credit_period, cd.billing_address, cd.delivery_address, cd.gstin, cd.pan, 
             cd.place_of_supply, cd.reverse_charge, cd.type_of_registration,
-            CASE 
-              WHEN c.type = 'Customer' THEN 
-                GREATEST(
-                  COALESCE(cd.total_amount, 0),
-                  COALESCE((SELECT SUM(i.remaining_amount) FROM invoices i WHERE i.customer_id = c.code), 0)
-                )
-              ELSE COALESCE(sd.total_amount, 0)
-            END AS total_amount,
+            ${totalAmountSql},
             cd.notes, cd.payment, cd.date, cd.order_follow_up,
             COALESCE(cd.opening_no_1, sd.opening_no_1, 0) AS opening_no_1,
             COALESCE(cd.opening_no_2, sd.opening_no_2, 0) AS opening_no_2,
             COALESCE(cd.opening_balance, sd.opening_balance, 0) AS opening_balance,
             ${openingDueDateSelect},
-            CASE 
-              WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
-                COALESCE((SELECT SUM(i.reference_no_1) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
-              ELSE COALESCE(sd.no_1, cd.no_1, 0)
-            END AS no_1,
-            CASE 
-              WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
-                COALESCE((SELECT SUM(i.reference_no_2) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
-              ELSE COALESCE(sd.no_2, cd.no_2, 0)
-            END AS no_2,
+            ${splitSql},
             sd.credit_limit, sd.division, sd.due_date, sd.payment_status, sd.note, sd.note_date,
             sd.material_type, sd.opening_net_kg, sd.total_net_kg,
             COALESCE(
@@ -303,8 +391,8 @@ const Contact = {
 
 
   update: async (id, updateData) => {
-    const colState = await ensureOpeningDueDateColumns();
-    const { customerHasOpeningDueDate, supplierHasOpeningDueDate } = colState;
+    const colState = await ensureContactExtraColumns();
+    const { customerHasOpeningDueDate, supplierHasOpeningDueDate, customerExtraCols } = colState;
     const openingDueDateSelect = getOpeningDueDateSelectSql(colState);
     const connection = await db.getConnection();
 
@@ -334,55 +422,29 @@ const Contact = {
 
       // Update customer_details or supplier_details based on type
       if (type === 'Customer' && details && Object.keys(details).length > 0) {
-        // Query existing unpaid invoices to avoid accidentally wiping out live balance
-        const [cRows] = await connection.query('SELECT code FROM contacts WHERE id = ? LIMIT 1', [id]);
-        const custCode = cRows.length > 0 ? cRows[0].code : null;
-
-        let unpaidInvoices = 0;
-        let invoiceNo1 = 0;
-        let invoiceNo2 = 0;
-        if (custCode) {
-          const [invSums] = await connection.query(
-            'SELECT COALESCE(SUM(remaining_amount), 0) as total_unpaid, COALESCE(SUM(reference_no_1), 0) as total_no1, COALESCE(SUM(reference_no_2), 0) as total_no2 FROM invoices WHERE customer_id = ?',
-            [custCode]
-          );
-          if (invSums.length > 0) {
-            unpaidInvoices = parseFloat(invSums[0].total_unpaid) || 0;
-            invoiceNo1 = parseFloat(invSums[0].total_no1) || 0;
-            invoiceNo2 = parseFloat(invSums[0].total_no2) || 0;
-          }
-        }
-
         const customerFields = [];
         const customerValues = [];
         for (const [key, value] of Object.entries(details)) {
           if (!validCustomerDetailColumns.has(key)) continue;
           if (key === 'opening_due_date' && !customerHasOpeningDueDate) continue;
-          let val = dateFields.has(key) ? sanitizeDate(value) : value;
-
-          if (key === 'total_amount') {
-            const numVal = parseFloat(val) || 0;
-            if (numVal < unpaidInvoices) {
-              val = unpaidInvoices;
-            }
-          } else if (key === 'no_1' && invoiceNo1 > 0) {
-            const numVal = parseFloat(val) || 0;
-            if (numVal === 0) {
-              val = invoiceNo1;
-            }
-          } else if (key === 'no_2' && invoiceNo2 > 0) {
-            const numVal = parseFloat(val) || 0;
-            if (numVal === 0) {
-              val = invoiceNo2;
-            }
-          }
+          if (CUSTOMER_TEXT_EXTRA_COLS.includes(key) && !customerExtraCols[key]) continue;
+          const val = dateFields.has(key) ? sanitizeDate(value) : value;
 
           customerFields.push(`${key} = ?`);
           customerValues.push(val);
         }
-        customerValues.push(id); // contact_id
-        const updateCustomerQuery = `UPDATE customer_details SET ${customerFields.join(', ')} WHERE contact_id = ?`;
-        await connection.query(updateCustomerQuery, customerValues);
+        if (customerFields.length > 0) {
+          customerValues.push(id); // contact_id
+          const updateCustomerQuery = `UPDATE customer_details SET ${customerFields.join(', ')} WHERE contact_id = ?`;
+          await connection.query(updateCustomerQuery, customerValues);
+        }
+
+        // Deterministically sync live total_amount, no_1, no_2 & FIFO remaining_amount
+        try {
+          await recalculateCustomerBalances(id, connection);
+        } catch (cbErr) {
+          console.warn('Error recalculating customer balance on update:', cbErr.message);
+        }
       } else if (type === 'Supplier' && details && Object.keys(details).length > 0) {
         const supplierFields = [];
         const supplierValues = [];
@@ -402,6 +464,13 @@ const Contact = {
         const updateSupplierQuery = `UPDATE supplier_details SET ${supplierFields.join(', ')} WHERE contact_id = ?`;
         await connection.query(updateSupplierQuery, supplierValues);
 
+        // Recalculate supplier FIFO Rupee balances whenever opening balance / details change
+        try {
+          await recalculateSupplierPIBalances(id, connection);
+        } catch (piErr) {
+          console.warn('Error recalculating supplier PI balance on update:', piErr);
+        }
+
         // If material_type or opening_net_kg was modified, recalculate FIFO Net KG
         if (details.material_type !== undefined || details.opening_net_kg !== undefined) {
           try {
@@ -416,32 +485,18 @@ const Contact = {
 
       // Return the updated contact row with joined details (optional)
       // UPDATED query to select total_amount
+      const totalAmountSql = getCustomerLedgerTotalSql();
+      const splitSql = getCustomerLedgerSplitSql(colState);
       const [rows] = await connection.query(
         `SELECT c.*, cd.credit_period, cd.billing_address, cd.delivery_address, cd.gstin, cd.pan, 
      cd.place_of_supply, cd.reverse_charge, cd.type_of_registration,
-            CASE 
-              WHEN c.type = 'Customer' THEN 
-                GREATEST(
-                  COALESCE(cd.total_amount, 0),
-                  COALESCE((SELECT SUM(i.remaining_amount) FROM invoices i WHERE i.customer_id = c.code), 0)
-                )
-              ELSE COALESCE(sd.total_amount, 0)
-            END AS total_amount,
+            ${totalAmountSql},
             cd.notes, cd.payment, cd.date, cd.order_follow_up,
             COALESCE(cd.opening_no_1, sd.opening_no_1, 0) AS opening_no_1,
             COALESCE(cd.opening_no_2, sd.opening_no_2, 0) AS opening_no_2,
             COALESCE(cd.opening_balance, sd.opening_balance, 0) AS opening_balance,
             ${openingDueDateSelect},
-            CASE 
-              WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
-                COALESCE((SELECT SUM(i.reference_no_1) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
-              ELSE COALESCE(sd.no_1, cd.no_1, 0)
-            END AS no_1,
-            CASE 
-              WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
-                COALESCE((SELECT SUM(i.reference_no_2) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
-              ELSE COALESCE(sd.no_2, cd.no_2, 0)
-            END AS no_2,
+            ${splitSql},
      sd.credit_limit, sd.division, sd.due_date, sd.payment_status, sd.note, sd.note_date,
      sd.material_type, sd.opening_net_kg, sd.total_net_kg
      FROM contacts c
@@ -579,7 +634,7 @@ const Contact = {
 
   // Paginated search with multi-term support and type filter
   findAllPaginated: async ({ page = 1, limit = 10000, search = '', type = '', sortBy = 'c.contact_name', sortOrder = 'ASC' }) => {
-    const colState = await ensureOpeningDueDateColumns();
+    const colState = await ensureContactExtraColumns();
     const openingDueDateSelect = getOpeningDueDateSelectSql(colState);
     const offset = (page - 1) * limit;
 
@@ -636,34 +691,20 @@ const Contact = {
     const total = countResult[0].total;
 
     // Data query
+    const totalAmountSql = getCustomerLedgerTotalSql();
+    const splitSql = getCustomerLedgerSplitSql(colState);
     const dataQuery = `
       SELECT
         c.*,
         cd.credit_period, cd.billing_address, cd.delivery_address, cd.gstin, cd.pan, 
         cd.place_of_supply, cd.reverse_charge, cd.type_of_registration,
-            CASE 
-              WHEN c.type = 'Customer' THEN 
-                GREATEST(
-                  COALESCE(cd.total_amount, 0),
-                  COALESCE((SELECT SUM(i.remaining_amount) FROM invoices i WHERE i.customer_id = c.code), 0)
-                )
-              ELSE COALESCE(sd.total_amount, 0)
-            END AS total_amount,
+        ${totalAmountSql},
         cd.notes, cd.payment, cd.date, cd.order_follow_up,
         COALESCE(cd.opening_no_1, sd.opening_no_1, 0) AS opening_no_1,
         COALESCE(cd.opening_no_2, sd.opening_no_2, 0) AS opening_no_2,
         COALESCE(cd.opening_balance, sd.opening_balance, 0) AS opening_balance,
         ${openingDueDateSelect},
-        CASE 
-          WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
-            COALESCE((SELECT SUM(i.reference_no_1) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
-          ELSE COALESCE(sd.no_1, cd.no_1, 0)
-        END AS no_1,
-            CASE 
-              WHEN c.type = 'Customer' AND COALESCE(cd.no_1, 0) = 0 AND COALESCE(cd.no_2, 0) = 0 THEN
-                COALESCE((SELECT SUM(i.reference_no_2) FROM invoices i WHERE i.customer_id = c.code AND i.remaining_amount > 0), 0)
-              ELSE COALESCE(sd.no_2, cd.no_2, 0)
-            END AS no_2,
+        ${splitSql},
         sd.credit_limit, sd.division, sd.due_date, sd.payment_status, sd.note, sd.note_date,
      sd.material_type, sd.opening_net_kg, sd.total_net_kg,
         COALESCE(

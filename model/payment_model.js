@@ -108,31 +108,124 @@ const Payment = {
     try {
       await connection.beginTransaction();
 
-      // Build SET part dynamically for update fields
+      // 1. Lock and load existing payment so we can reverse account & supplier effects
+      const [existingRows] = await connection.query(
+        'SELECT * FROM payments WHERE id = ? LIMIT 1 FOR UPDATE',
+        [id]
+      );
+      if (existingRows.length === 0) {
+        throw new Error('Payment not found');
+      }
+      const existing = existingRows[0];
+      const oldAmount = parseFloat(existing.amount) || 0;
+      const oldAccountId = existing.account_id;
+      const oldContactId = existing.contact_id;
+
+      // 2. Reverse old bank account deduction & remove old account_history entry
+      if (oldAccountId && oldAmount !== 0) {
+        await connection.query(
+          'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+          [oldAmount, oldAccountId]
+        );
+      }
+      await connection.query('DELETE FROM account_history WHERE payment_id = ?', [id]);
+
+      // 3. Whitelisted UPDATE SET clause for payments
+      const validPaymentColumns = new Set([
+        'date', 'amount', 'account_id', 'contact_id',
+        'description', 'reference', 'note', 'image_url', 'user_id'
+      ]);
       const fields = [];
       const values = [];
-      for (const [key, value] of Object.entries(updateData)) {
-        if (key !== 'id' && value !== undefined) {
-          fields.push(`${key} = ?`);
-          values.push(value);
+      for (const [key, rawValue] of Object.entries(updateData)) {
+        if (!validPaymentColumns.has(key) || rawValue === undefined) continue;
+        let val = rawValue;
+        if (key === 'account_id' || key === 'contact_id') {
+          val = val === '' || val === null ? null : parseInt(val, 10);
+          if (Number.isNaN(val)) val = null;
+        } else if (key === 'amount') {
+          val = parseFloat(val) || 0;
         }
+        fields.push(`${key} = ?`);
+        values.push(val);
       }
-      values.push(id);
 
-      const updateQuery = `UPDATE payments SET ${fields.join(', ')} WHERE id = ?`;
-      await connection.query(updateQuery, values);
+      if (fields.length > 0) {
+        values.push(id);
+        await connection.query(`UPDATE payments SET ${fields.join(', ')} WHERE id = ?`, values);
+      }
 
-      const [rows] = await connection.query('SELECT * FROM payments WHERE id = ?', [id]);
-      if (rows.length > 0 && rows[0].contact_id) {
+      const [rows] = await connection.query('SELECT * FROM payments WHERE id = ? LIMIT 1', [id]);
+      const updated = rows[0];
+
+      // 4. Re-apply new bank account deduction & insert fresh account_history
+      const newAmount = parseFloat(updated.amount) || 0;
+      const newAccountId = updated.account_id;
+      const newContactId = updated.contact_id;
+
+      if (newAccountId) {
+        await connection.query(
+          'UPDATE accounts SET balance = balance - ? WHERE id = ?',
+          [newAmount, newAccountId]
+        );
+        const [accRows] = await connection.query(
+          'SELECT balance FROM accounts WHERE id = ? LIMIT 1',
+          [newAccountId]
+        );
+        const balanceAfter = accRows[0]?.balance || 0;
+
+        let contactName = null;
+        let contactType = null;
+        if (newContactId) {
+          const [cRows] = await connection.query(
+            'SELECT contact_name, type FROM contacts WHERE id = ? LIMIT 1',
+            [newContactId]
+          );
+          if (cRows.length > 0) {
+            contactName = cRows[0].contact_name;
+            contactType = cRows[0].type;
+          }
+        }
+
+        await connection.query(
+          `INSERT INTO account_history
+           (account_id, transaction_type, amount, contact_id, contact_name, contact_type,
+            date, description, reference, payment_id, balance_after, user_id)
+           VALUES (?, 'DEBIT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            newAccountId,
+            Math.abs(newAmount),
+            newContactId || null,
+            contactName,
+            contactType,
+            updated.date,
+            updated.description || null,
+            updated.reference || null,
+            id,
+            balanceAfter,
+            updated.user_id || null
+          ]
+        );
+      }
+
+      // 5. Deterministically recalculate BOTH old and new supplier balances
+      if (oldContactId) {
         try {
-          await recalculateSupplierPIBalances(rows[0].contact_id, connection);
+          await recalculateSupplierPIBalances(oldContactId, connection);
         } catch (uErr) {
-          console.error('Error in payment update balance recalc:', uErr.message);
+          console.error('Error in old supplier payment update recalc:', uErr.message);
         }
       }
-      await connection.commit();
+      if (newContactId && Number(newContactId) !== Number(oldContactId)) {
+        try {
+          await recalculateSupplierPIBalances(newContactId, connection);
+        } catch (uErr) {
+          console.error('Error in new supplier payment update recalc:', uErr.message);
+        }
+      }
 
-      return rows[0];
+      await connection.commit();
+      return updated;
     } catch (error) {
       await connection.rollback();
       throw error;
@@ -146,8 +239,24 @@ const Payment = {
     try {
       await connection.beginTransaction();
 
-      const [pRows] = await connection.query('SELECT contact_id FROM payments WHERE id = ?', [id]);
-      const contactId = pRows[0]?.contact_id;
+      const [pRows] = await connection.query(
+        'SELECT * FROM payments WHERE id = ? LIMIT 1 FOR UPDATE',
+        [id]
+      );
+      const payment = pRows[0];
+      const contactId = payment?.contact_id;
+
+      // Reverse bank account balance & remove account_history
+      if (payment) {
+        const oldAmount = parseFloat(payment.amount) || 0;
+        if (payment.account_id && oldAmount !== 0) {
+          await connection.query(
+            'UPDATE accounts SET balance = balance + ? WHERE id = ?',
+            [oldAmount, payment.account_id]
+          );
+        }
+        await connection.query('DELETE FROM account_history WHERE payment_id = ?', [id]);
+      }
 
       const [result] = await connection.query('DELETE FROM payments WHERE id = ?', [id]);
 
@@ -227,6 +336,12 @@ const Payment = {
         );
       }
 
+      try {
+        await recalculateSupplierPIBalances(contactId, connection);
+      } catch (rErr) {
+        console.error('Error recalculating supplier balance on deleteByContactId:', rErr.message);
+      }
+
       await connection.commit();
       return {
         deletedCount: deletedPayments,
@@ -243,11 +358,16 @@ const Payment = {
   },
 
   // Paginated search with multi-term support
-  findAllPaginated: async ({ page = 1, limit = 10, search = '' }) => {
+  findAllPaginated: async ({ page = 1, limit = 10, search = '', contact_id = null }) => {
     const offset = (page - 1) * limit;
 
     let whereConditions = [];
     let queryParams = [];
+
+    if (contact_id) {
+      whereConditions.push('(p.contact_id = ?)');
+      queryParams.push(contact_id);
+    }
 
     if (search && search.trim()) {
       const terms = search.trim().split(/\s+/).filter(t => t.length > 0);
