@@ -40,23 +40,30 @@ const resolveMasterItemCode = async (connection, rawCode) => {
   return null;
 };
 
+let initColumnsPromise = null;
 const Invoice = {
   initColumns: async () => {
-    try {
-      await db.query('ALTER TABLE invoice_items ADD COLUMN box_name VARCHAR(255) NULL');
-    } catch (e) {}
-    try {
-      await db.query('ALTER TABLE invoice_items ADD COLUMN shrink_name VARCHAR(255) NULL');
-    } catch (e) {}
-    try {
-      await db.query('ALTER TABLE invoice_items ADD COLUMN ld_name VARCHAR(255) NULL');
-    } catch (e) {}
-    try {
-      await db.query('ALTER TABLE invoices MODIFY COLUMN tr_number VARCHAR(255) NULL');
-    } catch (e) {}
-    try {
-      await db.query('ALTER TABLE invoices MODIFY COLUMN lr_number VARCHAR(255) NULL');
-    } catch (e) {}
+    if (!initColumnsPromise) {
+      initColumnsPromise = (async () => {
+        const statements = [
+          'ALTER TABLE invoice_items ADD COLUMN box_name VARCHAR(255) NULL',
+          'ALTER TABLE invoice_items ADD COLUMN shrink_name VARCHAR(255) NULL',
+          'ALTER TABLE invoice_items ADD COLUMN ld_name VARCHAR(255) NULL',
+          'ALTER TABLE invoices MODIFY COLUMN tr_number VARCHAR(255) NULL',
+          'ALTER TABLE invoices MODIFY COLUMN lr_number VARCHAR(255) NULL',
+          'ALTER TABLE invoices ADD COLUMN is_wa TINYINT(1) NOT NULL DEFAULT 0',
+          'ALTER TABLE invoices ADD COLUMN is_dispatched TINYINT(1) NOT NULL DEFAULT 0',
+          'ALTER TABLE invoices ADD COLUMN is_okay TINYINT(1) NOT NULL DEFAULT 0',
+          'ALTER TABLE invoices ADD COLUMN is_note TINYINT(1) NOT NULL DEFAULT 0',
+        ];
+        for (const sql of statements) {
+          try {
+            await db.query(sql);
+          } catch (e) {}
+        }
+      })();
+    }
+    return initColumnsPromise;
   },
 
   create: async (invoiceData) => {
@@ -78,12 +85,15 @@ const Invoice = {
       const refNo1 = toDec(invoiceData.reference_no_1);
       const refNo2 = toDec(invoiceData.reference_no_2);
 
-      // 1. Insert into invoices table (Unchanged)
+      const toFlag = (val) => (val === true || val === 1 || val === '1' || val === 'true' ? 1 : 0);
+
+      // 1. Insert into invoices table
       const invoiceFields = [
         'invoice_number', 'invoice_date', 'customer_id', 'reference_no_1',
         'reference_no_2', 'sub_total', 'gst_amount', 'other_charge', 'other_charge_amount',
         'grand_total', 'tr_number', 'lr_number',
-        'remaining_amount' // Added new field
+        'is_wa', 'is_dispatched', 'is_okay', 'is_note',
+        'remaining_amount'
       ];
       const invoiceValues = [
         invoiceData.invoice_number || null,
@@ -98,6 +108,10 @@ const Invoice = {
         toDec(invoiceData.grand_total) || 0,
         invoiceData.tr_number ? String(invoiceData.tr_number).substring(0, 255) : null,
         invoiceData.lr_number ? String(invoiceData.lr_number).substring(0, 255) : null,
+        toFlag(invoiceData.is_wa),
+        toFlag(invoiceData.is_dispatched),
+        toFlag(invoiceData.is_okay),
+        toFlag(invoiceData.is_note),
         toDec(invoiceData.grand_total) || 0 // Set remaining_amount = grand_total
       ];
       const invoiceQuery = `INSERT INTO invoices (${invoiceFields.join(', ')}) VALUES (?)`;
@@ -363,12 +377,13 @@ const Invoice = {
   },
 
   findById: async (id) => {
+    await Invoice.initColumns();
     const [rows] = await db.query('SELECT * FROM invoices WHERE id = ?', [id]);
     return rows.length > 0 ? rows[0] : null;
   },
 
   findAll: async () => {
-    // This function already uses SELECT *, so it will automatically include 'rate_kg'. No changes needed.
+    await Invoice.initColumns();
     const invoicesQuery = 'SELECT * FROM invoices ORDER BY invoice_date DESC, id DESC';
     const [invoices] = await db.query(invoicesQuery);
 
@@ -394,6 +409,7 @@ const Invoice = {
 
   // --- CHANGE: Replaced the old simple update function with this advanced one ---
   update: async (id, invoiceData) => {
+    await Invoice.initColumns();
     const { items = [], deleted_item_ids = [], cartons = undefined, ...mainInvoiceData } = invoiceData;
     const connection = await db.getConnection();
 
@@ -772,13 +788,22 @@ const Invoice = {
         'invoice_number', 'invoice_date', 'customer_id',
         'reference_no_1', 'reference_no_2', 'sub_total',
         'gst_amount', 'other_charge', 'other_charge_amount',
-        'grand_total', 'remaining_amount', 'tr_number', 'lr_number'
+        'grand_total', 'remaining_amount', 'tr_number', 'lr_number',
+        'is_wa', 'is_dispatched', 'is_okay', 'is_note'
       ];
 
       const updateData = {};
       for (const col of validInvoiceColumns) {
         if (Object.prototype.hasOwnProperty.call(mainInvoiceData, col)) {
           updateData[col] = mainInvoiceData[col];
+        }
+      }
+
+      const flagFields = ['is_wa', 'is_dispatched', 'is_okay', 'is_note'];
+      for (const flagField of flagFields) {
+        if (Object.prototype.hasOwnProperty.call(updateData, flagField)) {
+          const v = updateData[flagField];
+          updateData[flagField] = (v === true || v === 1 || v === '1' || v === 'true') ? 1 : 0;
         }
       }
 
@@ -1075,13 +1100,13 @@ const Invoice = {
   },
 
   getInvoiceSummary: async () => {
-    // Unchanged
+    await Invoice.initColumns();
     const currentDate = new Date();
     const query = `
       SELECT 
         i.id, i.invoice_number AS invoiceNo, i.invoice_date, i.customer_id,
         i.reference_no_1 AS No1, i.reference_no_2 AS No2, cd.credit_period,
-        i.remaining_amount
+        i.remaining_amount, i.is_wa, i.is_dispatched, i.is_okay, i.is_note
       FROM invoices i
       LEFT JOIN contacts c ON i.customer_id = c.code
       LEFT JOIN customer_details cd ON c.id = cd.contact_id
@@ -1111,13 +1136,18 @@ const Invoice = {
         id: row.id, invoiceNo: row.invoiceNo, cutomer_id: row.customer_id, daysElapsed,
         creditDays, daysLeft: daysLeft >= 0 ? daysLeft : 0, daysOverdue, status,
         No1: row.No1 || 0, No2: row.No2 || 0, No1_plus_No2: parseNumber(row.No1) + parseNumber(row.No2),
-        remaining_amount: parseNumber(row.remaining_amount)
+        remaining_amount: parseNumber(row.remaining_amount),
+        is_wa: Boolean(row.is_wa),
+        is_dispatched: Boolean(row.is_dispatched),
+        is_okay: Boolean(row.is_okay),
+        is_note: Boolean(row.is_note)
       };
     });
   },
 
   // Paginated invoice summary with search
   getInvoiceSummaryPaginated: async ({ page = 1, limit = 10, search = '' }) => {
+    await Invoice.initColumns();
     const currentDate = new Date();
     const isAll = limit === 'all' || Number(limit) >= 100000;
     const numLimit = isAll ? 1000000 : (parseInt(limit, 10) || 10);
@@ -1207,7 +1237,7 @@ const Invoice = {
         i.id, i.invoice_number AS invoiceNo, i.invoice_date, i.customer_id,
         c.contact_name, i.grand_total, i.sub_total,
         i.reference_no_1 AS No1, i.reference_no_2 AS No2, cd.credit_period,
-        i.remaining_amount
+        i.remaining_amount, i.is_wa, i.is_dispatched, i.is_okay, i.is_note
       FROM invoices i
       LEFT JOIN contacts c ON i.customer_id = c.code
       LEFT JOIN customer_details cd ON c.id = cd.contact_id
@@ -1255,7 +1285,11 @@ const Invoice = {
         No1: row.No1 || 0,
         No2: row.No2 || 0,
         No1_plus_No2: parseNumber(row.No1) + parseNumber(row.No2),
-        remaining_amount: parseNumber(row.remaining_amount)
+        remaining_amount: parseNumber(row.remaining_amount),
+        is_wa: Boolean(row.is_wa),
+        is_dispatched: Boolean(row.is_dispatched),
+        is_okay: Boolean(row.is_okay),
+        is_note: Boolean(row.is_note)
       };
     });
 
