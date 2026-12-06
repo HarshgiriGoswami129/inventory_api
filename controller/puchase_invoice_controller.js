@@ -5,7 +5,7 @@ const SalesLock = require('../model/sales_lock_model');
 const UndoAction = require('../model/undo_action_model');
 
 // Helper function to process invoice items with new calculation logic
-const processInvoiceItems = (items = []) => {
+const processInvoiceItems = (items = [], isPcsMode = false) => {
   if (!items || !Array.isArray(items)) {
     return [];
   }
@@ -17,32 +17,59 @@ const processInvoiceItems = (items = []) => {
   };
 
   return items.map(item => {
+    const pcsNoteVal =
+      item.pcs_note !== undefined && item.pcs_note !== null && String(item.pcs_note).trim() !== ''
+        ? String(item.pcs_note)
+        : null;
+
+    if (isPcsMode) {
+      const totalPcs = toNum(item.total_psc || item.total_per_6a);
+      return {
+        ...item,
+        stock_kg: 0,
+        scrap: 0,
+        labour: 0,
+        kg_dzn: 0,
+        actual_dzn_wt: 0,
+        total_per_6a: totalPcs,
+        rate_pcr: toNum(item.rate_pcr),
+        total_kg: 0,
+        no_of_peti: 0,
+        peti_wt: 0,
+        peti_balance: 0,
+        ret_peti_no: 0,
+        net_kg: 0,
+        amount: toNum(item.amount),
+        total_psc: totalPcs,
+        pati_status: 2,
+        notes: item.notes || null,
+        pcs_note: pcsNoteVal,
+        peti_Type: 'NET',
+        code: item.code || null
+      };
+    }
+
     const resolvedPetiType =
       item.peti_Type || item.petiType || item.peti_type || item.pati_type || item.patiType || null;
     const isNetPeti =
       typeof resolvedPetiType === 'string' && resolvedPetiType.trim().toUpperCase() === 'NET';
 
-    // Ensure input values are treated as numbers (NET rows do not use crates/peti)
     const no_of_peti = isNetPeti ? 0 : toNum(item.no_of_peti);
     const ret_peti_no = isNetPeti ? 0 : toNum(item.ret_peti_no);
     const peti_wt = isNetPeti ? 0 : toNum(item.peti_wt);
-
-    // 1. Calculate the balance
     const peti_balance = isNetPeti ? 0 : (no_of_peti - ret_peti_no);
 
-    // 2. Determine the status: 0 = Pending, 1 = Partial, 2 = Done
     let pati_status;
     if (isNetPeti) {
-      pati_status = 2; // Done - NET items do not use crates/peti
+      pati_status = 2;
     } else if (ret_peti_no === 0) {
-      pati_status = 0; // Pending - no peti returned
+      pati_status = 0;
     } else if (ret_peti_no >= no_of_peti) {
-      pati_status = 2; // Done - all peti returned
+      pati_status = 2;
     } else {
-      pati_status = 1; // Partial - some peti returned
+      pati_status = 1;
     }
 
-    // 3. Return sanitized item object
     return {
       ...item,
       stock_kg: toNum(item.stock_kg),
@@ -62,12 +89,12 @@ const processInvoiceItems = (items = []) => {
       total_psc: toNum(item.total_psc),
       pati_status: pati_status,
       notes: item.notes || null,
+      pcs_note: pcsNoteVal,
       peti_Type: isNetPeti ? 'NET' : resolvedPetiType,
       code: item.code || null
     };
   });
 };
-
 
 const purchaseInvoiceController = {
   addInvoiceWithItems: async (req, res) => {
@@ -91,7 +118,15 @@ const purchaseInvoiceController = {
         invoiceData.due_date = invoiceData.issue_date;
       }
 
-      const processedItems = processInvoiceItems(line_items);
+      const isPcsMode =
+        invoiceData.is_pcs === true ||
+        invoiceData.is_pcs === 1 ||
+        invoiceData.is_pcs === '1' ||
+        invoiceData.is_pcs === 'true' ||
+        invoiceData.isPcs === true;
+      invoiceData.is_pcs = isPcsMode ? 1 : 0;
+
+      const processedItems = processInvoiceItems(line_items, isPcsMode);
 
       const newInvoice = await PurchaseInvoice.createWithStockUpdate(
         invoiceData,
@@ -174,7 +209,15 @@ const purchaseInvoiceController = {
       }
 
       // Process items to add calculated fields before sending to the model
-      const processedItems = processInvoiceItems(line_items);
+      const isPcsMode =
+        invoiceData.is_pcs === true ||
+        invoiceData.is_pcs === 1 ||
+        invoiceData.is_pcs === '1' ||
+        invoiceData.is_pcs === 'true' ||
+        invoiceData.isPcs === true;
+      invoiceData.is_pcs = isPcsMode ? 1 : 0;
+
+      const processedItems = processInvoiceItems(line_items, isPcsMode);
 
       const updatedInvoice = await PurchaseInvoice.updateWithItems(
         id,

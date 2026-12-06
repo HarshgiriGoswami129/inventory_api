@@ -1,8 +1,31 @@
 const db = require('../config/db');
 const { recalculateSupplierPIBalances, recalculateSupplierKGBalances } = require('../utils/supplier_balance_helper');
 
+let piPcsColumnsPromise = null;
+const ensurePurchaseInvoicePcsColumns = async () => {
+  if (!piPcsColumnsPromise) {
+    piPcsColumnsPromise = (async () => {
+      const statements = [
+        'ALTER TABLE purchase_invoices ADD COLUMN is_pcs TINYINT(1) NOT NULL DEFAULT 0',
+        'ALTER TABLE purchase_invoice_items ADD COLUMN pcs_note VARCHAR(255) NULL',
+      ];
+      for (const sql of statements) {
+        try {
+          await db.query(sql);
+        } catch (err) {
+          if (err && err.code !== 'ER_DUP_FIELDNAME' && !String(err.message || '').includes('Duplicate column')) {
+            console.warn('PI Pcs column init warning:', err.message);
+          }
+        }
+      }
+    })();
+  }
+  return piPcsColumnsPromise;
+};
+
 const PurchaseInvoice = {
   createWithStockUpdate: async (invoiceData, lineItems, userCode, invoiceTotal) => {
+    await ensurePurchaseInvoicePcsColumns();
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
@@ -11,7 +34,7 @@ const PurchaseInvoice = {
       const allowedInvoiceFields = [
         'code_user', 'user', 'invoice_number', 'issue_date', 'due_date',
         'total_amount', 'balance_due', 'image_url',
-        'total_net_kg', 'balance_net_kg', 'material_type'
+        'total_net_kg', 'balance_net_kg', 'material_type', 'is_pcs'
       ];
       const sanitizedInvoice = {};
       for (const field of allowedInvoiceFields) {
@@ -20,8 +43,19 @@ const PurchaseInvoice = {
         }
       }
 
-      // Calculate total net kg from line items
-      const calcNetKg = (lineItems || []).reduce((sum, itm) => sum + (parseFloat(itm.net_kg) || 0), 0);
+      const isPcsInvoice = Boolean(
+        sanitizedInvoice.is_pcs === true ||
+        sanitizedInvoice.is_pcs === 1 ||
+        sanitizedInvoice.is_pcs === '1' ||
+        sanitizedInvoice.is_pcs === 'true' ||
+        invoiceData.isPcs === true
+      );
+      sanitizedInvoice.is_pcs = isPcsInvoice ? 1 : 0;
+
+      // Calculate total net kg from line items (always 0 in Pcs mode)
+      const calcNetKg = isPcsInvoice
+        ? 0
+        : (lineItems || []).reduce((sum, itm) => sum + (parseFloat(itm.net_kg) || 0), 0);
       sanitizedInvoice.total_net_kg = calcNetKg;
       sanitizedInvoice.balance_net_kg = calcNetKg;
 
@@ -82,7 +116,7 @@ const PurchaseInvoice = {
         'item_code', 'code', 'description', 'stock_kg', 'scrap', 'labour',
         'kg_dzn', 'actual_dzn_wt', 'total_per_6a', 'rate_pcr', 'total_kg',
         'no_of_peti', 'peti_wt', 'peti_balance', 'ret_peti_no', 'peti_Type',
-        'net_kg', 'amount', 'notes', 'pati_status', 'pic_or_kg', 'total_psc'
+        'net_kg', 'amount', 'notes', 'pcs_note', 'pati_status', 'pic_or_kg', 'total_psc'
       ];
 
       // Loop through each line item
@@ -107,21 +141,25 @@ const PurchaseInvoice = {
           }
 
           itemData.invoice_id = newInvoiceId;
-          itemData.stock_kg = toDec(itemData.stock_kg);
-          itemData.scrap = toDec(itemData.scrap);
-          itemData.labour = toDec(itemData.labour);
-          itemData.kg_dzn = toDec(itemData.kg_dzn);
-          itemData.actual_dzn_wt = toDec(itemData.actual_dzn_wt);
-          itemData.total_per_6a = toDec(itemData.total_per_6a);
+          itemData.stock_kg = isPcsInvoice ? 0 : toDec(itemData.stock_kg);
+          itemData.scrap = isPcsInvoice ? 0 : toDec(itemData.scrap);
+          itemData.labour = isPcsInvoice ? 0 : toDec(itemData.labour);
+          itemData.kg_dzn = isPcsInvoice ? 0 : toDec(itemData.kg_dzn);
+          itemData.actual_dzn_wt = isPcsInvoice ? 0 : toDec(itemData.actual_dzn_wt);
+          itemData.total_per_6a = isPcsInvoice ? toDec(itemData.total_psc || itemData.total_per_6a) : toDec(itemData.total_per_6a);
           itemData.rate_pcr = toDec(itemData.rate_pcr);
-          itemData.total_kg = toDec(itemData.total_kg);
-          itemData.no_of_peti = toDec(itemData.no_of_peti);
-          itemData.peti_wt = toDec(itemData.peti_wt);
-          itemData.peti_balance = toDec(itemData.peti_balance);
-          itemData.ret_peti_no = toDec(itemData.ret_peti_no);
-          itemData.net_kg = toDec(itemData.net_kg);
+          itemData.total_kg = isPcsInvoice ? 0 : toDec(itemData.total_kg);
+          itemData.no_of_peti = isPcsInvoice ? 0 : toDec(itemData.no_of_peti);
+          itemData.peti_wt = isPcsInvoice ? 0 : toDec(itemData.peti_wt);
+          itemData.peti_balance = isPcsInvoice ? 0 : toDec(itemData.peti_balance);
+          itemData.ret_peti_no = isPcsInvoice ? 0 : toDec(itemData.ret_peti_no);
+          itemData.net_kg = isPcsInvoice ? 0 : toDec(itemData.net_kg);
           itemData.amount = toDec(itemData.amount);
           itemData.total_psc = toDec(itemData.total_psc);
+          if (isPcsInvoice) {
+            itemData.pati_status = 2;
+            itemData.peti_Type = 'NET';
+          }
           if (itemData.pic_or_kg !== undefined) {
             itemData.pic_or_kg = Number(itemData.pic_or_kg) || 0;
           }
@@ -131,7 +169,7 @@ const PurchaseInvoice = {
 
           // --- ENHANCED STOCK UPDATE & SUPPLIER MERGE LOGIC ---
           const totalPcs = parseFloat(item.total_psc || item.quantity_pcs || item.pcs) || 0;
-          const totalKg = parseFloat(item.net_kg || item.total_kg || item.kg) || 0;
+          const totalKg = isPcsInvoice ? 0 : (parseFloat(item.net_kg || item.total_kg || item.kg) || 0);
           const itemCodeVal = item.code || item.item_code;
           const userVal = userCode || sanitizedInvoice.code_user || item.user;
 
@@ -180,21 +218,23 @@ const PurchaseInvoice = {
             `;
             await connection.query(updateBoxQuery, [totalPcs > 0 ? totalPcs : totalKg, itemCodeVal]);
 
-            // 4. Shrink Inventory Update (KG)
-            const updateShrinkQuery = `
-              UPDATE shrink_inventory 
-              SET shrink_quantity = shrink_quantity + ? 
-              WHERE shrink_name = ?
-            `;
-            await connection.query(updateShrinkQuery, [totalKg > 0 ? totalKg : totalPcs, itemCodeVal]);
+            // 4. Shrink Inventory Update (KG) - skip in Pcs-only mode
+            if (!isPcsInvoice) {
+              const updateShrinkQuery = `
+                UPDATE shrink_inventory 
+                SET shrink_quantity = shrink_quantity + ? 
+                WHERE shrink_name = ?
+              `;
+              await connection.query(updateShrinkQuery, [totalKg > 0 ? totalKg : totalPcs, itemCodeVal]);
 
-            // 5. LD Inventory Update (KG)
-            const updateLdQuery = `
-              UPDATE ld_inventory 
-              SET ld_quantity = ld_quantity + ? 
-              WHERE ld_name = ?
-            `;
-            await connection.query(updateLdQuery, [totalKg > 0 ? totalKg : totalPcs, itemCodeVal]);
+              // 5. LD Inventory Update (KG)
+              const updateLdQuery = `
+                UPDATE ld_inventory 
+                SET ld_quantity = ld_quantity + ? 
+                WHERE ld_name = ?
+              `;
+              await connection.query(updateLdQuery, [totalKg > 0 ? totalKg : totalPcs, itemCodeVal]);
+            }
 
             // 6. Supplier Inventory Items Sync (code_user merging)
             if (userVal) {
@@ -298,18 +338,32 @@ const PurchaseInvoice = {
   // REPLACE the old updateWithItems function with this one
 
   updateWithItems: async (invoiceId, invoiceData, lineItems = [], deletedItemIds = []) => {
+    await ensurePurchaseInvoicePcsColumns();
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
 
       // Step 1: Update the main invoice details (sanitize fields)
-      const allowedInvoiceFields = ['invoice_number', 'issue_date', 'due_date', 'image_url', 'code_user', 'user'];
+      const allowedInvoiceFields = ['invoice_number', 'issue_date', 'due_date', 'image_url', 'code_user', 'user', 'is_pcs'];
       const sanitizedInvoice = {};
       for (const field of allowedInvoiceFields) {
         if (invoiceData[field] !== undefined) {
           sanitizedInvoice[field] = invoiceData[field];
         }
       }
+
+      if (sanitizedInvoice.is_pcs !== undefined || invoiceData.isPcs !== undefined) {
+        const flag = sanitizedInvoice.is_pcs ?? invoiceData.isPcs;
+        sanitizedInvoice.is_pcs = (flag === true || flag === 1 || flag === '1' || flag === 'true') ? 1 : 0;
+      }
+
+      const [existingInvMeta] = await connection.query(
+        'SELECT is_pcs FROM purchase_invoices WHERE id = ? LIMIT 1',
+        [invoiceId]
+      );
+      const isPcsInvoice = sanitizedInvoice.is_pcs !== undefined
+        ? Boolean(sanitizedInvoice.is_pcs)
+        : Boolean(existingInvMeta[0]?.is_pcs);
 
       if (sanitizedInvoice.due_date !== undefined && (!sanitizedInvoice.due_date || (typeof sanitizedInvoice.due_date === 'string' && sanitizedInvoice.due_date.trim() === ''))) {
         sanitizedInvoice.due_date = sanitizedInvoice.issue_date || new Date().toISOString().split('T')[0];
@@ -357,7 +411,7 @@ const PurchaseInvoice = {
         'item_code', 'code', 'description', 'stock_kg', 'scrap', 'labour',
         'kg_dzn', 'actual_dzn_wt', 'total_per_6a', 'rate_pcr', 'total_kg',
         'no_of_peti', 'peti_wt', 'peti_balance', 'ret_peti_no', 'peti_Type',
-        'net_kg', 'amount', 'notes', 'pati_status', 'pic_or_kg', 'total_psc'
+        'net_kg', 'amount', 'notes', 'pcs_note', 'pati_status', 'pic_or_kg', 'total_psc'
       ];
 
       // Step 4: Loop through lineItems - UPDATE existing, INSERT new
@@ -385,21 +439,25 @@ const PurchaseInvoice = {
         }
 
         // Numbers sanitization
-        itemData.stock_kg = toDec(itemData.stock_kg);
-        itemData.scrap = toDec(itemData.scrap);
-        itemData.labour = toDec(itemData.labour);
-        itemData.kg_dzn = toDec(itemData.kg_dzn);
-        itemData.actual_dzn_wt = toDec(itemData.actual_dzn_wt);
+        itemData.stock_kg = isPcsInvoice ? 0 : toDec(itemData.stock_kg);
+        itemData.scrap = isPcsInvoice ? 0 : toDec(itemData.scrap);
+        itemData.labour = isPcsInvoice ? 0 : toDec(itemData.labour);
+        itemData.kg_dzn = isPcsInvoice ? 0 : toDec(itemData.kg_dzn);
+        itemData.actual_dzn_wt = isPcsInvoice ? 0 : toDec(itemData.actual_dzn_wt);
         itemData.rate_pcr = toDec(itemData.rate_pcr);
-        itemData.total_kg = toDec(itemData.total_kg);
-        itemData.no_of_peti = toDec(itemData.no_of_peti);
-        itemData.peti_wt = toDec(itemData.peti_wt);
-        itemData.peti_balance = toDec(itemData.peti_balance);
-        itemData.ret_peti_no = toDec(itemData.ret_peti_no);
-        itemData.net_kg = toDec(itemData.net_kg);
+        itemData.total_kg = isPcsInvoice ? 0 : toDec(itemData.total_kg);
+        itemData.no_of_peti = isPcsInvoice ? 0 : toDec(itemData.no_of_peti);
+        itemData.peti_wt = isPcsInvoice ? 0 : toDec(itemData.peti_wt);
+        itemData.peti_balance = isPcsInvoice ? 0 : toDec(itemData.peti_balance);
+        itemData.ret_peti_no = isPcsInvoice ? 0 : toDec(itemData.ret_peti_no);
+        itemData.net_kg = isPcsInvoice ? 0 : toDec(itemData.net_kg);
         itemData.amount = toDec(itemData.amount);
         itemData.total_psc = toDec(itemData.total_psc);
-        itemData.total_per_6a = toDec(itemData.total_per_6a);
+        itemData.total_per_6a = isPcsInvoice ? itemData.total_psc : toDec(itemData.total_per_6a);
+        if (isPcsInvoice) {
+          itemData.pati_status = 2;
+          itemData.peti_Type = 'NET';
+        }
         if (itemData.pic_or_kg !== undefined) {
           itemData.pic_or_kg = Number(itemData.pic_or_kg) || 0;
         }
@@ -436,7 +494,9 @@ const PurchaseInvoice = {
         const amountPaid = Math.max(0, oldTotal - oldBalance);
         const newBalance = Math.max(0, newTotal - amountPaid);
 
-        const calcUpdateNetKg = (lineItems || []).reduce((sum, itm) => sum + (parseFloat(itm.net_kg) || 0), 0);
+        const calcUpdateNetKg = isPcsInvoice
+          ? 0
+          : (lineItems || []).reduce((sum, itm) => sum + (parseFloat(itm.net_kg) || 0), 0);
         await connection.query(
           'UPDATE purchase_invoices SET total_amount = ?, total_net_kg = ? WHERE id = ?',
           [newTotal, calcUpdateNetKg, invoiceId]
@@ -477,6 +537,7 @@ const PurchaseInvoice = {
   },
 
   findAll: async () => {
+    await ensurePurchaseInvoicePcsColumns();
     const [rows] = await db.query(`
       SELECT *,
         CASE
@@ -492,6 +553,7 @@ const PurchaseInvoice = {
   // Paginated search with multi-term support
   // Paginated search with multi-field and multi-term support
   findAllPaginated: async ({ page = 1, limit = 10, search = '' }) => {
+    await ensurePurchaseInvoicePcsColumns();
     const offset = (page - 1) * limit;
 
     let whereConditions = [];
@@ -693,11 +755,13 @@ const PurchaseInvoice = {
         [id]
       );
 
+      const isPcsInvoice = Boolean(invoice.is_pcs);
+
       // 3. Reverse stock for each item (remove stock that was added during invoice creation)
       for (const item of items) {
         const itemCode = item.code || item.item_code;
         const totalPcs = parseFloat(item.total_psc) || 0;
-        const totalKg = parseFloat(item.net_kg || item.total_kg || item.stock_kg) || 0;
+        const totalKg = isPcsInvoice ? 0 : (parseFloat(item.net_kg || item.total_kg || item.stock_kg) || 0);
 
         if (!itemCode || (totalPcs <= 0 && totalKg <= 0)) continue;
 
@@ -748,26 +812,28 @@ const PurchaseInvoice = {
           console.log('Box inventory reversal skipped:', boxErr.message);
         }
 
-        // 3.4 Reverse Shrink Inventory
-        try {
-          const shrinkQty = totalKg > 0 ? totalKg : totalPcs;
-          await connection.query(
-            'UPDATE shrink_inventory SET shrink_quantity = shrink_quantity - ? WHERE shrink_name = ?',
-            [shrinkQty, itemCode]
-          );
-        } catch (shrinkErr) {
-          console.log('Shrink inventory reversal skipped:', shrinkErr.message);
-        }
+        // 3.4 Reverse Shrink Inventory & 3.5 Reverse LD Inventory - skip in Pcs-only mode
+        if (!isPcsInvoice) {
+          try {
+            const shrinkQty = totalKg > 0 ? totalKg : totalPcs;
+            await connection.query(
+              'UPDATE shrink_inventory SET shrink_quantity = shrink_quantity - ? WHERE shrink_name = ?',
+              [shrinkQty, itemCode]
+            );
+          } catch (shrinkErr) {
+            console.log('Shrink inventory reversal skipped:', shrinkErr.message);
+          }
 
-        // 3.5 Reverse LD Inventory
-        try {
-          const ldQty = totalKg > 0 ? totalKg : totalPcs;
-          await connection.query(
-            'UPDATE ld_inventory SET ld_quantity = ld_quantity - ? WHERE ld_name = ?',
-            [ldQty, itemCode]
-          );
-        } catch (ldErr) {
-          console.log('LD inventory reversal skipped:', ldErr.message);
+          // 3.5 Reverse LD Inventory
+          try {
+            const ldQty = totalKg > 0 ? totalKg : totalPcs;
+            await connection.query(
+              'UPDATE ld_inventory SET ld_quantity = ld_quantity - ? WHERE ld_name = ?',
+              [ldQty, itemCode]
+            );
+          } catch (ldErr) {
+            console.log('LD inventory reversal skipped:', ldErr.message);
+          }
         }
 
         // 3.6 Reverse Supplier Inventory Items (inventory_items)
