@@ -22,33 +22,6 @@ const processInvoiceItems = (items = [], isPcsMode = false) => {
         ? String(item.pcs_note)
         : null;
 
-    if (isPcsMode) {
-      const totalPcs = toNum(item.total_psc || item.total_per_6a);
-      return {
-        ...item,
-        stock_kg: 0,
-        scrap: 0,
-        labour: 0,
-        kg_dzn: 0,
-        actual_dzn_wt: 0,
-        total_per_6a: totalPcs,
-        rate_pcr: toNum(item.rate_pcr),
-        total_kg: 0,
-        no_of_peti: 0,
-        peti_wt: 0,
-        peti_balance: 0,
-        ret_peti_no: 0,
-        net_kg: 0,
-        amount: toNum(item.amount),
-        total_psc: totalPcs,
-        pati_status: 2,
-        notes: item.notes || null,
-        pcs_note: pcsNoteVal,
-        peti_Type: 'NET',
-        code: item.code || null
-      };
-    }
-
     const resolvedPetiType =
       item.peti_Type || item.petiType || item.peti_type || item.pati_type || item.patiType || null;
     const isNetPeti =
@@ -68,6 +41,33 @@ const processInvoiceItems = (items = [], isPcsMode = false) => {
       pati_status = 2;
     } else {
       pati_status = 1;
+    }
+
+    if (isPcsMode) {
+      const totalPcs = toNum(item.total_psc || item.total_per_6a);
+      return {
+        ...item,
+        stock_kg: 0,
+        scrap: 0,
+        labour: 0,
+        kg_dzn: 0,
+        actual_dzn_wt: 0,
+        total_per_6a: totalPcs,
+        rate_pcr: toNum(item.rate_pcr),
+        total_kg: 0,
+        no_of_peti: no_of_peti,
+        peti_wt: peti_wt,
+        peti_balance: peti_balance,
+        ret_peti_no: ret_peti_no,
+        net_kg: 0,
+        amount: toNum(item.amount),
+        total_psc: totalPcs,
+        pati_status: pati_status,
+        notes: item.notes || null,
+        pcs_note: pcsNoteVal,
+        peti_Type: isNetPeti ? 'NET' : resolvedPetiType,
+        code: item.code || null
+      };
     }
 
     return {

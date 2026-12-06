@@ -149,17 +149,13 @@ const PurchaseInvoice = {
           itemData.total_per_6a = isPcsInvoice ? toDec(itemData.total_psc || itemData.total_per_6a) : toDec(itemData.total_per_6a);
           itemData.rate_pcr = toDec(itemData.rate_pcr);
           itemData.total_kg = isPcsInvoice ? 0 : toDec(itemData.total_kg);
-          itemData.no_of_peti = isPcsInvoice ? 0 : toDec(itemData.no_of_peti);
-          itemData.peti_wt = isPcsInvoice ? 0 : toDec(itemData.peti_wt);
-          itemData.peti_balance = isPcsInvoice ? 0 : toDec(itemData.peti_balance);
-          itemData.ret_peti_no = isPcsInvoice ? 0 : toDec(itemData.ret_peti_no);
+          itemData.no_of_peti = toDec(itemData.no_of_peti);
+          itemData.peti_wt = toDec(itemData.peti_wt);
+          itemData.peti_balance = toDec(itemData.peti_balance);
+          itemData.ret_peti_no = toDec(itemData.ret_peti_no);
           itemData.net_kg = isPcsInvoice ? 0 : toDec(itemData.net_kg);
           itemData.amount = toDec(itemData.amount);
           itemData.total_psc = toDec(itemData.total_psc);
-          if (isPcsInvoice) {
-            itemData.pati_status = 2;
-            itemData.peti_Type = 'NET';
-          }
           if (itemData.pic_or_kg !== undefined) {
             itemData.pic_or_kg = Number(itemData.pic_or_kg) || 0;
           }
@@ -446,18 +442,14 @@ const PurchaseInvoice = {
         itemData.actual_dzn_wt = isPcsInvoice ? 0 : toDec(itemData.actual_dzn_wt);
         itemData.rate_pcr = toDec(itemData.rate_pcr);
         itemData.total_kg = isPcsInvoice ? 0 : toDec(itemData.total_kg);
-        itemData.no_of_peti = isPcsInvoice ? 0 : toDec(itemData.no_of_peti);
-        itemData.peti_wt = isPcsInvoice ? 0 : toDec(itemData.peti_wt);
-        itemData.peti_balance = isPcsInvoice ? 0 : toDec(itemData.peti_balance);
-        itemData.ret_peti_no = isPcsInvoice ? 0 : toDec(itemData.ret_peti_no);
+        itemData.no_of_peti = toDec(itemData.no_of_peti);
+        itemData.peti_wt = toDec(itemData.peti_wt);
+        itemData.peti_balance = toDec(itemData.peti_balance);
+        itemData.ret_peti_no = toDec(itemData.ret_peti_no);
         itemData.net_kg = isPcsInvoice ? 0 : toDec(itemData.net_kg);
         itemData.amount = toDec(itemData.amount);
         itemData.total_psc = toDec(itemData.total_psc);
         itemData.total_per_6a = isPcsInvoice ? itemData.total_psc : toDec(itemData.total_per_6a);
-        if (isPcsInvoice) {
-          itemData.pati_status = 2;
-          itemData.peti_Type = 'NET';
-        }
         if (itemData.pic_or_kg !== undefined) {
           itemData.pic_or_kg = Number(itemData.pic_or_kg) || 0;
         }
