@@ -54,6 +54,8 @@ const Invoice = {
           'ALTER TABLE invoices ADD COLUMN is_wa TINYINT(1) NOT NULL DEFAULT 0',
           'ALTER TABLE invoices ADD COLUMN is_dispatched TINYINT(1) NOT NULL DEFAULT 0',
           'ALTER TABLE invoices ADD COLUMN is_okay TINYINT(1) NOT NULL DEFAULT 0',
+          'ALTER TABLE invoices ADD COLUMN is_gst TINYINT(1) NOT NULL DEFAULT 0',
+          'ALTER TABLE invoices ADD COLUMN is_freight TINYINT(1) NOT NULL DEFAULT 0',
           'ALTER TABLE invoices ADD COLUMN is_note TINYINT(1) NOT NULL DEFAULT 0',
           'ALTER TABLE invoices ADD COLUMN invoice_note TEXT NULL',
           'ALTER TABLE invoices ADD COLUMN attachment_url VARCHAR(500) NULL',
@@ -101,7 +103,7 @@ const Invoice = {
         'invoice_number', 'invoice_date', 'customer_id', 'reference_no_1',
         'reference_no_2', 'sub_total', 'gst_amount', 'other_charge', 'other_charge_amount',
         'grand_total', 'tr_number', 'lr_number',
-        'is_wa', 'is_dispatched', 'is_okay', 'is_note', 'invoice_note', 'attachment_url',
+        'is_wa', 'is_dispatched', 'is_okay', 'is_gst', 'is_freight', 'is_note', 'invoice_note', 'attachment_url',
         'remaining_amount'
       ];
       const invoiceValues = [
@@ -120,6 +122,8 @@ const Invoice = {
         toFlag(invoiceData.is_wa),
         toFlag(invoiceData.is_dispatched),
         toFlag(invoiceData.is_okay),
+        toFlag(invoiceData.is_gst),
+        toFlag(invoiceData.is_freight),
         computedIsNote,
         invoiceNote || null,
         invoiceData.attachment_url || null,
@@ -801,7 +805,7 @@ const Invoice = {
         'reference_no_1', 'reference_no_2', 'sub_total',
         'gst_amount', 'other_charge', 'other_charge_amount',
         'grand_total', 'remaining_amount', 'tr_number', 'lr_number',
-        'is_wa', 'is_dispatched', 'is_okay', 'is_note',
+        'is_wa', 'is_dispatched', 'is_okay', 'is_gst', 'is_freight', 'is_note',
         'invoice_note', 'attachment_url'
       ];
 
@@ -812,7 +816,7 @@ const Invoice = {
         }
       }
 
-      const flagFields = ['is_wa', 'is_dispatched', 'is_okay', 'is_note'];
+      const flagFields = ['is_wa', 'is_dispatched', 'is_okay', 'is_gst', 'is_freight', 'is_note'];
       for (const flagField of flagFields) {
         if (Object.prototype.hasOwnProperty.call(updateData, flagField)) {
           const v = updateData[flagField];
@@ -1128,7 +1132,7 @@ const Invoice = {
       SELECT 
         i.id, i.invoice_number AS invoiceNo, i.invoice_date, i.customer_id,
         i.reference_no_1 AS No1, i.reference_no_2 AS No2, cd.credit_period,
-        i.remaining_amount, i.is_wa, i.is_dispatched, i.is_okay, i.is_note,
+        i.remaining_amount, i.is_wa, i.is_dispatched, i.is_okay, i.is_gst, i.is_freight, i.is_note,
         i.invoice_note, i.attachment_url
       FROM invoices i
       LEFT JOIN contacts c ON i.customer_id = c.code
@@ -1163,6 +1167,8 @@ const Invoice = {
         is_wa: Boolean(row.is_wa),
         is_dispatched: Boolean(row.is_dispatched),
         is_okay: Boolean(row.is_okay),
+        is_gst: Boolean(row.is_gst),
+        is_freight: Boolean(row.is_freight),
         is_note: Boolean(row.is_note) || Boolean(String(row.invoice_note || '').trim()),
         invoice_note: row.invoice_note || '',
         attachment_url: row.attachment_url || null
@@ -1262,7 +1268,7 @@ const Invoice = {
         i.id, i.invoice_number AS invoiceNo, i.invoice_date, i.customer_id,
         c.contact_name, i.grand_total, i.sub_total,
         i.reference_no_1 AS No1, i.reference_no_2 AS No2, cd.credit_period,
-        i.remaining_amount, i.is_wa, i.is_dispatched, i.is_okay, i.is_note,
+        i.remaining_amount, i.is_wa, i.is_dispatched, i.is_okay, i.is_gst, i.is_freight, i.is_note,
         i.invoice_note, i.attachment_url
       FROM invoices i
       LEFT JOIN contacts c ON i.customer_id = c.code
@@ -1315,6 +1321,8 @@ const Invoice = {
         is_wa: Boolean(row.is_wa),
         is_dispatched: Boolean(row.is_dispatched),
         is_okay: Boolean(row.is_okay),
+        is_gst: Boolean(row.is_gst),
+        is_freight: Boolean(row.is_freight),
         is_note: Boolean(row.is_note) || Boolean(String(row.invoice_note || '').trim()),
         invoice_note: row.invoice_note || '',
         attachment_url: row.attachment_url || null
