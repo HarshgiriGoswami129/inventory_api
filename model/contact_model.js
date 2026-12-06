@@ -18,7 +18,7 @@ const validCustomerDetailColumns = new Set([
   'place_of_supply', 'reverse_charge', 'type_of_registration', 'total_amount',
   'notes', 'payment', 'date', 'order_follow_up', 'no_1', 'no_2', 'category_type',
   'opening_no_1', 'opening_no_2', 'opening_balance', 'opening_due_date',
-  'transport', 'flies', 'b2b', 'sales_type'
+  'transport', 'flies', 'b2b', 'sales_type', 'brand_codes'
 ]);
 
 const validSupplierDetailColumns = new Set([
@@ -28,7 +28,38 @@ const validSupplierDetailColumns = new Set([
   'material_type', 'opening_net_kg', 'total_net_kg'
 ]);
 
-const CUSTOMER_TEXT_EXTRA_COLS = ['transport', 'flies', 'b2b', 'sales_type'];
+const CUSTOMER_TEXT_EXTRA_COLS = ['transport', 'flies', 'b2b', 'sales_type', 'brand_codes'];
+
+const normalizeBrandCodesValue = (val) => {
+  if (val === undefined || val === null || val === '') return null;
+  let arr = [];
+  if (Array.isArray(val)) {
+    arr = val;
+  } else if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) arr = parsed;
+      } catch (e) {
+        arr = trimmed.split(',');
+      }
+    } else {
+      arr = trimmed.split(',');
+    }
+  }
+  const seen = new Set();
+  const cleaned = [];
+  for (const item of arr) {
+    const s = String(item ?? '').trim();
+    if (s && !seen.has(s.toLowerCase())) {
+      seen.add(s.toLowerCase());
+      cleaned.push(s);
+    }
+  }
+  return cleaned.length > 0 ? JSON.stringify(cleaned) : null;
+};
 
 let contactExtraColPromise = null;
 const ensureTableColumn = async (tableName, columnName, alterSql) => {
@@ -57,6 +88,7 @@ const ensureContactExtraColumns = async () => {
         flies,
         b2b,
         sales_type,
+        brand_codes,
       ] = await Promise.all([
         ensureTableColumn(
           'customer_details',
@@ -77,12 +109,14 @@ const ensureContactExtraColumns = async () => {
           ensureTableColumn(
             'customer_details',
             col,
-            `ALTER TABLE customer_details ADD COLUMN ${col} VARCHAR(255) DEFAULT NULL`
+            col === 'brand_codes'
+              ? 'ALTER TABLE customer_details ADD COLUMN brand_codes TEXT DEFAULT NULL'
+              : `ALTER TABLE customer_details ADD COLUMN ${col} VARCHAR(255) DEFAULT NULL`
           )
         ),
       ]);
 
-      const customerExtraCols = { transport, flies, b2b, sales_type };
+      const customerExtraCols = { transport, flies, b2b, sales_type, brand_codes };
       const allReady =
         customerHasOpeningDueDate &&
         supplierHasOpeningDueDate &&
@@ -210,7 +244,7 @@ const Contact = {
           place_of_supply, reverse_charge, type_of_registration, total_amount,
           // ADD these new fields
           notes, payment, date, order_follow_up, no_1, no_2, opening_due_date,
-          transport, flies, b2b, sales_type
+          transport, flies, b2b, sales_type, brand_codes
         } = baseData.details || {};
 
         // Update the INSERT query
@@ -224,6 +258,7 @@ const Contact = {
           flies: (flies ?? baseData.flies ?? '') || null,
           b2b: (b2b ?? baseData.b2b ?? '') || null,
           sales_type: (sales_type ?? baseData.sales_type ?? '') || null,
+          brand_codes: normalizeBrandCodesValue(brand_codes ?? baseData.brand_codes),
         };
         const enabledExtraCols = CUSTOMER_TEXT_EXTRA_COLS.filter((col) => customerExtraCols[col]);
 
@@ -428,7 +463,12 @@ const Contact = {
           if (!validCustomerDetailColumns.has(key)) continue;
           if (key === 'opening_due_date' && !customerHasOpeningDueDate) continue;
           if (CUSTOMER_TEXT_EXTRA_COLS.includes(key) && !customerExtraCols[key]) continue;
-          const val = dateFields.has(key) ? sanitizeDate(value) : value;
+          const val =
+            key === 'brand_codes'
+              ? normalizeBrandCodesValue(value)
+              : dateFields.has(key)
+                ? sanitizeDate(value)
+                : value;
 
           customerFields.push(`${key} = ?`);
           customerValues.push(val);
@@ -540,7 +580,9 @@ const Contact = {
   },
 
   findAllContactCodes: async () => {
-    const [rows] = await db.query('SELECT DISTINCT code FROM contacts WHERE code IS NOT NULL ORDER BY code');
+    const [rows] = await db.query(
+      "SELECT DISTINCT code, contact_name, type FROM contacts WHERE code IS NOT NULL AND code != '' ORDER BY code"
+    );
     return rows;
   },
 

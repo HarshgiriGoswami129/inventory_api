@@ -1,7 +1,31 @@
 const db = require('../config/db');
 
+let brandCodeColPromise = null;
+const ensureSalesOrderBrandCodeColumn = async () => {
+  if (!brandCodeColPromise) {
+    brandCodeColPromise = (async () => {
+      try {
+        const [cols] = await db.query("SHOW COLUMNS FROM sales_orders LIKE 'brand_code'");
+        if (cols && cols.length > 0) return true;
+        await db.query('ALTER TABLE sales_orders ADD COLUMN brand_code VARCHAR(255) DEFAULT NULL');
+        return true;
+      } catch (err) {
+        if (err && (err.code === 'ER_DUP_FIELDNAME' || String(err.message || '').includes('Duplicate column'))) {
+          return true;
+        }
+        brandCodeColPromise = null;
+        return false;
+      }
+    })();
+  }
+  return brandCodeColPromise;
+};
+
+ensureSalesOrderBrandCodeColumn().catch(() => {});
+
 const SalesOrder = {
   create: async (orderData) => {
+    await ensureSalesOrderBrandCodeColumn();
     // Auto-set initial_qty to same value as quantity_pcs
     orderData.initial_qty = orderData.quantity_pcs || null;
 
@@ -27,7 +51,7 @@ const SalesOrder = {
       'stock_qty', 'jw_qty', 'initial_qty', 'scrap', 'labour', 'kg_dzn', 'pcs_box', 'box_ctn',
       'pcs_ctn', 'kg_box', 'qty_ctn', 'total_kg', 'quantity_pcs',
       'order_stock', 'manufacturer_name', 'po_vr', 'note', 'invoice_status',
-      'created_by', 'customer_code', 'customer_name', 'rate_pcs', 'rate_kz',
+      'created_by', 'customer_code', 'customer_name', 'brand_code', 'rate_pcs', 'rate_kz',
       'pic_or_kg', 'total_rs'
     ];
     const placeholders = fields.map(() => '?').join(', ');
@@ -39,6 +63,7 @@ const SalesOrder = {
   },
 
   findAll: async () => {
+    await ensureSalesOrderBrandCodeColumn();
     const query = `
       SELECT so.*, c.contact_name as customer_name,
         CASE
@@ -66,6 +91,7 @@ const SalesOrder = {
   },
 
   findById: async (id) => {
+    await ensureSalesOrderBrandCodeColumn();
     const query = `
       SELECT so.*, c.contact_name as customer_name,
         CASE
@@ -84,6 +110,7 @@ const SalesOrder = {
   },
 
   update: async (id, orderData) => {
+    await ensureSalesOrderBrandCodeColumn();
     // If initial_qty is provided, validate against already invoiced quantity
     if (orderData.initial_qty !== undefined && orderData.initial_qty !== null && orderData.initial_qty !== '') {
       const [existingRows] = await db.query(
@@ -181,9 +208,16 @@ const SalesOrder = {
 
   getValidCodeUserList: async () => {
     const query = `
-      SELECT DISTINCT CONCAT(i.item_code, i.user) as code_user, i.user, c.contact_name, c.code, i.item_code
+      SELECT DISTINCT
+        CONCAT(i.item_code, i.user) as code_user,
+        i.user,
+        c.contact_name,
+        c.code,
+        i.item_code,
+        cd.brand_codes
       FROM inventory_items i
       INNER JOIN contacts c ON i.user = c.code
+      LEFT JOIN customer_details cd ON c.id = cd.contact_id
       WHERE c.type = 'Customer'
       AND i.code_user IS NOT NULL
       AND i.code_user != ''
@@ -194,8 +228,15 @@ const SalesOrder = {
   },
 
   getValidCodeUserListForSalesInvoices: async () => {
+    await ensureSalesOrderBrandCodeColumn();
     const query = `
-      SELECT DISTINCT CONCAT(i.item_code, i.user) as code_user, i.user, c.contact_name, c.code, i.item_code
+      SELECT
+        CONCAT(i.item_code, i.user) as code_user,
+        i.user,
+        c.contact_name,
+        c.code,
+        i.item_code,
+        MAX(NULLIF(so.brand_code, '')) as brand_code
       FROM inventory_items i
       INNER JOIN contacts c ON i.user = c.code
       INNER JOIN sales_orders so ON so.item_code = i.item_code
@@ -207,6 +248,7 @@ const SalesOrder = {
         AND i.code_user IS NOT NULL
         AND i.code_user != ''
         AND so.quantity_pcs > 0
+      GROUP BY CONCAT(i.item_code, i.user), i.user, c.contact_name, c.code, i.item_code
       ORDER BY code_user ASC
     `;
     const [rows] = await db.query(query);
@@ -353,6 +395,7 @@ const SalesOrder = {
             'so.customer_id',
             'so.customer_code',
             'so.customer_name',
+            'so.brand_code',
             'c.contact_name',
             'c.code',
             'so.item_code',
@@ -411,6 +454,7 @@ const SalesOrder = {
 
     const whereClause = whereConditions.length > 0 ? `WHERE ${whereConditions.join(' AND ')}` : '';
 
+    await ensureSalesOrderBrandCodeColumn();
     // Count query
     const countQuery = `
       SELECT COUNT(DISTINCT so.id) as total 

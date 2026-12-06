@@ -17,16 +17,24 @@ const processInvoiceItems = (items = []) => {
   };
 
   return items.map(item => {
-    // Ensure input values are treated as numbers
-    const no_of_peti = toNum(item.no_of_peti);
-    const ret_peti_no = toNum(item.ret_peti_no);
+    const resolvedPetiType =
+      item.peti_Type || item.petiType || item.peti_type || item.pati_type || item.patiType || null;
+    const isNetPeti =
+      typeof resolvedPetiType === 'string' && resolvedPetiType.trim().toUpperCase() === 'NET';
+
+    // Ensure input values are treated as numbers (NET rows do not use crates/peti)
+    const no_of_peti = isNetPeti ? 0 : toNum(item.no_of_peti);
+    const ret_peti_no = isNetPeti ? 0 : toNum(item.ret_peti_no);
+    const peti_wt = isNetPeti ? 0 : toNum(item.peti_wt);
 
     // 1. Calculate the balance
-    const peti_balance = no_of_peti - ret_peti_no;
+    const peti_balance = isNetPeti ? 0 : (no_of_peti - ret_peti_no);
 
     // 2. Determine the status: 0 = Pending, 1 = Partial, 2 = Done
     let pati_status;
-    if (ret_peti_no === 0) {
+    if (isNetPeti) {
+      pati_status = 2; // Done - NET items do not use crates/peti
+    } else if (ret_peti_no === 0) {
       pati_status = 0; // Pending - no peti returned
     } else if (ret_peti_no >= no_of_peti) {
       pati_status = 2; // Done - all peti returned
@@ -46,7 +54,7 @@ const processInvoiceItems = (items = []) => {
       rate_pcr: toNum(item.rate_pcr),
       total_kg: toNum(item.total_kg),
       no_of_peti: no_of_peti,
-      peti_wt: toNum(item.peti_wt),
+      peti_wt: peti_wt,
       peti_balance: peti_balance,
       ret_peti_no: ret_peti_no,
       net_kg: toNum(item.net_kg),
@@ -54,7 +62,7 @@ const processInvoiceItems = (items = []) => {
       total_psc: toNum(item.total_psc),
       pati_status: pati_status,
       notes: item.notes || null,
-      peti_Type: item.peti_Type || item.petiType || item.peti_type || item.pati_type || item.patiType || null,
+      peti_Type: isNetPeti ? 'NET' : resolvedPetiType,
       code: item.code || null
     };
   });
@@ -357,4 +365,5 @@ const purchaseInvoiceController = {
   },
 };
 
+purchaseInvoiceController.processInvoiceItems = processInvoiceItems;
 module.exports = purchaseInvoiceController;

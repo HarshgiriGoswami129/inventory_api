@@ -55,6 +55,9 @@ const Invoice = {
           'ALTER TABLE invoices ADD COLUMN is_dispatched TINYINT(1) NOT NULL DEFAULT 0',
           'ALTER TABLE invoices ADD COLUMN is_okay TINYINT(1) NOT NULL DEFAULT 0',
           'ALTER TABLE invoices ADD COLUMN is_note TINYINT(1) NOT NULL DEFAULT 0',
+          'ALTER TABLE invoices ADD COLUMN invoice_note TEXT NULL',
+          'ALTER TABLE invoices ADD COLUMN attachment_url VARCHAR(500) NULL',
+          'ALTER TABLE invoice_items ADD COLUMN brand_code VARCHAR(255) NULL',
         ];
         for (const sql of statements) {
           try {
@@ -87,12 +90,18 @@ const Invoice = {
 
       const toFlag = (val) => (val === true || val === 1 || val === '1' || val === 'true' ? 1 : 0);
 
+      const invoiceNote =
+        invoiceData.invoice_note !== undefined && invoiceData.invoice_note !== null
+          ? String(invoiceData.invoice_note).trim()
+          : '';
+      const computedIsNote = invoiceNote ? 1 : toFlag(invoiceData.is_note);
+
       // 1. Insert into invoices table
       const invoiceFields = [
         'invoice_number', 'invoice_date', 'customer_id', 'reference_no_1',
         'reference_no_2', 'sub_total', 'gst_amount', 'other_charge', 'other_charge_amount',
         'grand_total', 'tr_number', 'lr_number',
-        'is_wa', 'is_dispatched', 'is_okay', 'is_note',
+        'is_wa', 'is_dispatched', 'is_okay', 'is_note', 'invoice_note', 'attachment_url',
         'remaining_amount'
       ];
       const invoiceValues = [
@@ -111,7 +120,9 @@ const Invoice = {
         toFlag(invoiceData.is_wa),
         toFlag(invoiceData.is_dispatched),
         toFlag(invoiceData.is_okay),
-        toFlag(invoiceData.is_note),
+        computedIsNote,
+        invoiceNote || null,
+        invoiceData.attachment_url || null,
         toDec(invoiceData.grand_total) || 0 // Set remaining_amount = grand_total
       ];
       const invoiceQuery = `INSERT INTO invoices (${invoiceFields.join(', ')}) VALUES (?)`;
@@ -120,9 +131,9 @@ const Invoice = {
 
       // 2. Insert invoice_items
       if (invoiceItems.length > 0) {
-        // --- CHANGE: Added 'rate_kg' to the list of fields ---
+        // --- CHANGE: Added 'rate_kg' and 'brand_code' to the list of fields ---
         const itemFields = [
-          'invoice_id', 'item_code', 'item_description', 'item_size', 'item_finish',
+          'invoice_id', 'item_code', 'brand_code', 'item_description', 'item_size', 'item_finish',
           'pcs_per_box', 'total_boxes', 'extra_pcs', 'total_pcs', 'total_weight',
           'scrap_lb', 'total_rs', 'brass', 'kg_box', 'lb', 'pcs_rate', 'rate_kg', 'box_wt',
           'tmp_wt', 'net_kg', 'box_name', 'shrink_name', 'ld_name'
@@ -131,6 +142,7 @@ const Invoice = {
         const itemValues = invoiceItems.map(item => [
           newInvoiceId,
           item.item_code || null,
+          item.brand_code || null,
           item.item_description || null,
           item.item_size || null,
           item.item_finish || null,
@@ -789,7 +801,8 @@ const Invoice = {
         'reference_no_1', 'reference_no_2', 'sub_total',
         'gst_amount', 'other_charge', 'other_charge_amount',
         'grand_total', 'remaining_amount', 'tr_number', 'lr_number',
-        'is_wa', 'is_dispatched', 'is_okay', 'is_note'
+        'is_wa', 'is_dispatched', 'is_okay', 'is_note',
+        'invoice_note', 'attachment_url'
       ];
 
       const updateData = {};
@@ -805,6 +818,15 @@ const Invoice = {
           const v = updateData[flagField];
           updateData[flagField] = (v === true || v === 1 || v === '1' || v === 'true') ? 1 : 0;
         }
+      }
+
+      if (Object.prototype.hasOwnProperty.call(updateData, 'invoice_note')) {
+        const trimmedNote =
+          updateData.invoice_note !== null && updateData.invoice_note !== undefined
+            ? String(updateData.invoice_note).trim()
+            : '';
+        updateData.invoice_note = trimmedNote || null;
+        updateData.is_note = trimmedNote ? 1 : 0;
       }
 
       // If grand_total changed, adjust remaining_amount accordingly
@@ -1106,7 +1128,8 @@ const Invoice = {
       SELECT 
         i.id, i.invoice_number AS invoiceNo, i.invoice_date, i.customer_id,
         i.reference_no_1 AS No1, i.reference_no_2 AS No2, cd.credit_period,
-        i.remaining_amount, i.is_wa, i.is_dispatched, i.is_okay, i.is_note
+        i.remaining_amount, i.is_wa, i.is_dispatched, i.is_okay, i.is_note,
+        i.invoice_note, i.attachment_url
       FROM invoices i
       LEFT JOIN contacts c ON i.customer_id = c.code
       LEFT JOIN customer_details cd ON c.id = cd.contact_id
@@ -1140,7 +1163,9 @@ const Invoice = {
         is_wa: Boolean(row.is_wa),
         is_dispatched: Boolean(row.is_dispatched),
         is_okay: Boolean(row.is_okay),
-        is_note: Boolean(row.is_note)
+        is_note: Boolean(row.is_note) || Boolean(String(row.invoice_note || '').trim()),
+        invoice_note: row.invoice_note || '',
+        attachment_url: row.attachment_url || null
       };
     });
   },
@@ -1237,7 +1262,8 @@ const Invoice = {
         i.id, i.invoice_number AS invoiceNo, i.invoice_date, i.customer_id,
         c.contact_name, i.grand_total, i.sub_total,
         i.reference_no_1 AS No1, i.reference_no_2 AS No2, cd.credit_period,
-        i.remaining_amount, i.is_wa, i.is_dispatched, i.is_okay, i.is_note
+        i.remaining_amount, i.is_wa, i.is_dispatched, i.is_okay, i.is_note,
+        i.invoice_note, i.attachment_url
       FROM invoices i
       LEFT JOIN contacts c ON i.customer_id = c.code
       LEFT JOIN customer_details cd ON c.id = cd.contact_id
@@ -1289,7 +1315,9 @@ const Invoice = {
         is_wa: Boolean(row.is_wa),
         is_dispatched: Boolean(row.is_dispatched),
         is_okay: Boolean(row.is_okay),
-        is_note: Boolean(row.is_note)
+        is_note: Boolean(row.is_note) || Boolean(String(row.invoice_note || '').trim()),
+        invoice_note: row.invoice_note || '',
+        attachment_url: row.attachment_url || null
       };
     });
 

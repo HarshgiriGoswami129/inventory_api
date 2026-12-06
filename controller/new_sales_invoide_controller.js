@@ -1,8 +1,29 @@
+const fs = require('fs');
+const path = require('path');
 const Invoice = require('../model/new_sales_invoice_model');
 const { logUserActivity } = require('../utils/activityLogger');
 const { compareChanges } = require('../utils/compareChanges');
 const SalesLock = require('../model/sales_lock_model');
 const UndoAction = require('../model/undo_action_model');
+
+const parseInvoiceRequestBody = (req) => {
+  if (req.body && typeof req.body.payload === 'string') {
+    try {
+      return JSON.parse(req.body.payload);
+    } catch (e) {
+      throw new Error('Invalid invoice payload JSON');
+    }
+  }
+  return { ...(req.body || {}) };
+};
+
+const safeRemoveUploadedFile = (relativeUrl) => {
+  if (!relativeUrl || typeof relativeUrl !== 'string') return;
+  const filename = path.basename(relativeUrl);
+  if (!filename) return;
+  const fullPath = path.join(__dirname, '..', 'uploads', filename);
+  fs.unlink(fullPath, () => {});
+};
 
 const invoiceController = {
   createInvoice: async (req, res) => {
@@ -17,14 +38,19 @@ const invoiceController = {
         });
       }
 
+      const invoiceData = parseInvoiceRequestBody(req);
+      if (req.file) {
+        invoiceData.attachment_url = `/uploads/${req.file.filename}`;
+      }
+
       console.log('--- Full Request Body Received in Controller ---');
-      console.log(JSON.stringify(req.body, null, 2));
-      const newInvoice = await Invoice.create(req.body);
+      console.log(JSON.stringify(invoiceData, null, 2));
+      const newInvoice = await Invoice.create(invoiceData);
       await logUserActivity(req, {
         model_name: 'invoices',
         action_type: 'CREATE',
         record_id: newInvoice.id,
-        description: `Created invoice ${req.body.invoice_number || ''}`
+        description: `Created invoice ${invoiceData.invoice_number || ''}`
       });
 
       const undoActionId = await UndoAction.recordAction({
@@ -33,12 +59,12 @@ const invoiceController = {
         module: 'sales_invoices',
         action_type: 'CREATE_SALES_INVOICE',
         record_id: newInvoice.id,
-        record_identifier: `SI #${req.body.invoice_number || newInvoice.id} (${req.body.customer_id || ''})`,
-        description: `Created Sales Invoice #${req.body.invoice_number || newInvoice.id}`,
+        record_identifier: `SI #${invoiceData.invoice_number || newInvoice.id} (${invoiceData.customer_id || ''})`,
+        description: `Created Sales Invoice #${invoiceData.invoice_number || newInvoice.id}`,
         action_data: {
           invoice_id: newInvoice.id,
-          invoice_number: req.body.invoice_number,
-          customer_id: req.body.customer_id
+          invoice_number: invoiceData.invoice_number,
+          customer_id: invoiceData.customer_id
         }
       });
 
@@ -61,7 +87,8 @@ const invoiceController = {
   // --- CHANGE: Modified to work with the new advanced model function ---
   updateInvoice: async (req, res) => {
     try {
-      const { id } = req.body;
+      const invoiceData = parseInvoiceRequestBody(req);
+      const { id } = invoiceData;
       if (!id) {
         return res.status(400).json({ success: false, message: 'Invoice ID is required in the body.' });
       }
@@ -72,13 +99,25 @@ const invoiceController = {
         return res.status(404).json({ success: false, message: 'Invoice not found' });
       }
 
+      if (req.file) {
+        invoiceData.attachment_url = `/uploads/${req.file.filename}`;
+        if (oldRecord.attachment_url && oldRecord.attachment_url !== invoiceData.attachment_url) {
+          safeRemoveUploadedFile(oldRecord.attachment_url);
+        }
+      } else if (invoiceData.remove_attachment === true || invoiceData.remove_attachment === 'true' || req.body?.remove_attachment === 'true') {
+        invoiceData.attachment_url = null;
+        if (oldRecord.attachment_url) {
+          safeRemoveUploadedFile(oldRecord.attachment_url);
+        }
+      }
+
       // Pass the entire request body to the model's update function.
       // The model is now smart enough to handle the complex data structure.
-      const result = await Invoice.update(id, req.body);
+      const result = await Invoice.update(id, invoiceData);
 
       if (result.success) {
         // Compare old vs new values (excluding items array for simplicity)
-        const { items, deleted_item_ids, ...mainData } = req.body;
+        const { items, deleted_item_ids, cartons, remove_attachment, ...mainData } = invoiceData;
         const changes = compareChanges(oldRecord, mainData);
 
         await logUserActivity(req, {

@@ -113,6 +113,13 @@ const SalesInvoice = {
   },
 
   findUnfinishedFinishesByCustomerId: async (customerId, code_user) => {
+    try {
+      const [cols] = await db.query("SHOW COLUMNS FROM sales_orders LIKE 'brand_code'");
+      if (!cols || cols.length === 0) {
+        await db.query('ALTER TABLE sales_orders ADD COLUMN brand_code VARCHAR(255) DEFAULT NULL');
+      }
+    } catch (e) {}
+
     // Query 1: Get all unfinished sales orders for the customer
     const salesOrderQuery = `
     SELECT DISTINCT
@@ -122,7 +129,8 @@ const SalesInvoice = {
       labour,
       pcs_box,
       note,
-      rate_pcs
+      rate_pcs,
+      brand_code
     FROM sales_orders 
     WHERE (customer_id = ? OR customer_code = ?) 
       AND quantity_pcs > 0 
@@ -142,7 +150,8 @@ const SalesInvoice = {
           labour,
           pcs_box,
           note,
-          rate_pcs
+          rate_pcs,
+          brand_code
         FROM sales_orders 
         WHERE (customer_id = ? OR customer_code = ?)
       `;
@@ -163,7 +172,8 @@ const SalesInvoice = {
           labour, 
           pcs_box, 
           '' as note, 
-          rate_pcs
+          rate_pcs,
+          '' as brand_code
         FROM inventory_items
         WHERE code_user = ? 
            OR code_user LIKE CONCAT(?, '_%') 
