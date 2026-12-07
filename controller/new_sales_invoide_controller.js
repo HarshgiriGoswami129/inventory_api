@@ -268,6 +268,20 @@ const invoiceController = {
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
   },
+
+  checkSalesOrderAvailability: async (req, res) => {
+    try {
+      const { customer_id, invoice_id = null, items = [] } = req.body || {};
+      const result = await Invoice.checkSalesOrderAvailability({
+        customer_id,
+        invoice_id,
+        items
+      });
+      res.status(200).json({ success: true, data: result });
+    } catch (error) {
+      res.status(500).json({ success: false, message: 'Server Error', error: error.message });
+    }
+  },
 };
 
 module.exports = invoiceController;

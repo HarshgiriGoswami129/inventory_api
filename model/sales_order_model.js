@@ -114,12 +114,15 @@ const SalesOrder = {
     // If initial_qty is provided, validate against already invoiced quantity
     if (orderData.initial_qty !== undefined && orderData.initial_qty !== null && orderData.initial_qty !== '') {
       const [existingRows] = await db.query(
-        'SELECT initial_qty, quantity_pcs, invoice_status FROM sales_orders WHERE id = ?',
+        'SELECT initial_qty, quantity_pcs, invoice_status, pic_or_kg, kg_dzn, rate_pcs, rate_kz, pcs_ctn FROM sales_orders WHERE id = ?',
         [id]
       );
       if (existingRows.length > 0) {
-        const currentInit = parseFloat(existingRows[0].initial_qty) || 0;
-        const currentRemaining = parseFloat(existingRows[0].quantity_pcs) || 0;
+        const existing = existingRows[0];
+        const currentRemaining = parseFloat(existing.quantity_pcs) || 0;
+        const currentInit = existing.initial_qty == null
+          ? currentRemaining
+          : (parseFloat(existing.initial_qty) || 0);
         const alreadyInvoiced = Math.max(0, currentInit - currentRemaining);
         const newInit = parseFloat(orderData.initial_qty) || 0;
 
@@ -137,6 +140,26 @@ const SalesOrder = {
           orderData.invoice_status = 'Partial';
         } else {
           orderData.invoice_status = 'Uninvoiced';
+        }
+
+        const effectiveKgDzn = orderData.kg_dzn !== undefined ? (parseFloat(orderData.kg_dzn) || 0) : (parseFloat(existing.kg_dzn) || 0);
+        if ((orderData.total_kg === undefined || orderData.total_kg === null || orderData.total_kg === '') && effectiveKgDzn > 0) {
+          orderData.total_kg = (effectiveKgDzn / 12) * newRemaining;
+        }
+
+        const effectivePcsCtn = orderData.pcs_ctn !== undefined ? (parseFloat(orderData.pcs_ctn) || 0) : (parseFloat(existing.pcs_ctn) || 0);
+        if ((orderData.qty_ctn === undefined || orderData.qty_ctn === null || orderData.qty_ctn === '') && effectivePcsCtn > 0) {
+          orderData.qty_ctn = newRemaining / effectivePcsCtn;
+        }
+
+        if (orderData.total_rs === undefined || orderData.total_rs === null || orderData.total_rs === '') {
+          const isPerKg = Number(orderData.pic_or_kg ?? existing.pic_or_kg) === 1;
+          const effRatePcs = parseFloat(orderData.rate_pcs ?? existing.rate_pcs) || 0;
+          const effRateKz = parseFloat(orderData.rate_kz ?? existing.rate_kz) || 0;
+          const effTotalKg = parseFloat(orderData.total_kg) || (effectiveKgDzn > 0 ? (effectiveKgDzn / 12) * newRemaining : 0);
+          orderData.total_rs = isPerKg
+            ? Math.round(effTotalKg * effRateKz * 100) / 100
+            : Math.round(newInit * effRatePcs * 100) / 100;
         }
       }
     } else {

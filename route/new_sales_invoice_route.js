@@ -33,6 +33,11 @@ router.post(
   [authMiddleware, checkPermission('sales_invoices')],
   invoiceController.getInvoiceSummary
 );
+router.post(
+  '/checkSalesOrderAvailability',
+  [authMiddleware, checkPermission('sales_invoices')],
+  invoiceController.checkSalesOrderAvailability
+);
 router.post('/statement', invoiceController.getStatement);
 
 module.exports = router;
