@@ -1448,7 +1448,7 @@ const Invoice = {
            )
            ORDER BY
              CASE WHEN quantity_pcs > 0 THEN 0 ELSE 1 END ASC,
-             CASE WHEN ? IS NOT NULL AND scrap = ? THEN 0 ELSE 1 END ASC,
+             CASE WHEN ? IS NULL AND ? IS NOT NULL AND scrap = ? THEN 0 ELSE 1 END ASC,
              id ASC`,
           [
             info.rawCode,
@@ -1460,27 +1460,33 @@ const Invoice = {
             customerIdVal,
             customerIdVal,
             customerIdVal,
+            invoice_id || null,
             info.scrap,
             info.scrap,
           ]
         );
 
+        const formatOrder = (o) => {
+          const rem = toNum(o.quantity_pcs);
+          const init = o.initial_qty == null ? rem : toNum(o.initial_qty);
+          return {
+            ...o,
+            initial_qty: init,
+            quantity_pcs: rem,
+            already_invoiced: Math.max(0, init - rem),
+          };
+        };
+
         const openOrders = orders.filter((o) => toNum(o.quantity_pcs) > 0);
         const availableQty = openOrders.reduce((sum, o) => sum + toNum(o.quantity_pcs), 0);
+        const firstOpenOrder = openOrders[0] || null;
+        const firstOpenQty = firstOpenOrder ? toNum(firstOpenOrder.quantity_pcs) : 0;
 
         if (availableQty < requiredPcs) {
-          const editableOrders = (openOrders.length > 0 ? openOrders : orders).map((o) => {
-            const rem = toNum(o.quantity_pcs);
-            const init = o.initial_qty == null ? rem : toNum(o.initial_qty);
-            return {
-              ...o,
-              initial_qty: init,
-              quantity_pcs: rem,
-              already_invoiced: Math.max(0, init - rem),
-            };
-          });
+          const editableOrders = (openOrders.length > 0 ? openOrders : orders).map(formatOrder);
 
           shortages.push({
+            issue_type: 'shortage',
             item_code: info.resolvedCode,
             raw_item_code: info.rawCode,
             item_finish: info.cleanFinish,
@@ -1489,14 +1495,53 @@ const Invoice = {
             already_in_invoice_qty: oldPcs,
             required_qty: requiredPcs,
             available_qty: availableQty,
+            active_order_available_qty: firstOpenQty,
             short_qty: Math.max(0, Number((requiredPcs - availableQty).toFixed(2))),
             matching_orders: editableOrders,
+            active_order: firstOpenOrder ? formatOrder(firstOpenOrder) : null,
+            next_orders: [],
+          });
+        } else if (openOrders.length > 1 && requiredPcs > firstOpenQty) {
+          let spill = requiredPcs - firstOpenQty;
+          const nextOrders = [];
+          for (const nextOrd of openOrders.slice(1)) {
+            if (spill <= 0) break;
+            const nextRem = toNum(nextOrd.quantity_pcs);
+            const willCut = Math.min(spill, nextRem);
+            nextOrders.push({
+              ...formatOrder(nextOrd),
+              will_cut_qty: Number(willCut.toFixed(2)),
+            });
+            spill -= willCut;
+          }
+
+          const activeFormatted = formatOrder(firstOpenOrder);
+          shortages.push({
+            issue_type: 'multi_order_split',
+            item_code: info.resolvedCode,
+            raw_item_code: info.rawCode,
+            item_finish: info.cleanFinish,
+            customer_id: customerIdVal,
+            si_total_qty: info.totalPcs,
+            already_in_invoice_qty: oldPcs,
+            required_qty: requiredPcs,
+            available_qty: availableQty,
+            active_order_available_qty: firstOpenQty,
+            short_qty: Number((requiredPcs - firstOpenQty).toFixed(2)),
+            matching_orders: [activeFormatted],
+            active_order: activeFormatted,
+            next_orders: nextOrders,
           });
         }
       }
 
+      const hasTrueShortage = shortages.some((s) => s.issue_type === 'shortage');
+      const hasMultiOrderSplit = shortages.some((s) => s.issue_type === 'multi_order_split');
+
       return {
         has_shortage: shortages.length > 0,
+        has_true_shortage: hasTrueShortage,
+        has_multi_order_split: hasMultiOrderSplit,
         shortages,
       };
     } finally {
