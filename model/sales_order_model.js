@@ -1,33 +1,41 @@
 const db = require('../config/db');
 
-let brandCodeColPromise = null;
-const ensureSalesOrderBrandCodeColumn = async () => {
-  if (!brandCodeColPromise) {
-    brandCodeColPromise = (async () => {
-      try {
-        const [cols] = await db.query("SHOW COLUMNS FROM sales_orders LIKE 'brand_code'");
-        if (cols && cols.length > 0) return true;
-        await db.query('ALTER TABLE sales_orders ADD COLUMN brand_code VARCHAR(255) DEFAULT NULL');
-        return true;
-      } catch (err) {
-        if (err && (err.code === 'ER_DUP_FIELDNAME' || String(err.message || '').includes('Duplicate column'))) {
-          return true;
+let extraColsPromise = null;
+const ensureSalesOrderExtraColumns = async () => {
+  if (!extraColsPromise) {
+    extraColsPromise = (async () => {
+      const cols = [
+        { name: 'brand_code', ddl: 'ALTER TABLE sales_orders ADD COLUMN brand_code VARCHAR(255) DEFAULT NULL' },
+        { name: 'is_urgent', ddl: 'ALTER TABLE sales_orders ADD COLUMN is_urgent TINYINT(1) NOT NULL DEFAULT 0' },
+      ];
+      for (const col of cols) {
+        try {
+          const [found] = await db.query(`SHOW COLUMNS FROM sales_orders LIKE '${col.name}'`);
+          if (!found || found.length === 0) {
+            await db.query(col.ddl);
+          }
+        } catch (err) {
+          if (!(err && (err.code === 'ER_DUP_FIELDNAME' || String(err.message || '').includes('Duplicate column')))) {
+            extraColsPromise = null;
+            return false;
+          }
         }
-        brandCodeColPromise = null;
-        return false;
       }
+      return true;
     })();
   }
-  return brandCodeColPromise;
+  return extraColsPromise;
 };
 
-ensureSalesOrderBrandCodeColumn().catch(() => {});
+ensureSalesOrderExtraColumns().catch(() => {});
 
 const SalesOrder = {
   create: async (orderData) => {
-    await ensureSalesOrderBrandCodeColumn();
+    await ensureSalesOrderExtraColumns();
     // Auto-set initial_qty to same value as quantity_pcs
     orderData.initial_qty = orderData.quantity_pcs || null;
+    const rawUrgent = orderData.is_urgent ?? orderData.isUrgent;
+    orderData.is_urgent = (rawUrgent === true || rawUrgent === 1 || rawUrgent === '1' || rawUrgent === 'true') ? 1 : 0;
 
     if (orderData.total_rs === undefined || orderData.total_rs === null || orderData.total_rs === '' || Number(orderData.total_rs) === 0) {
       const isPerKg = Number(orderData.pic_or_kg) === 1;
@@ -52,7 +60,7 @@ const SalesOrder = {
       'pcs_ctn', 'kg_box', 'qty_ctn', 'total_kg', 'quantity_pcs',
       'order_stock', 'manufacturer_name', 'po_vr', 'note', 'invoice_status',
       'created_by', 'customer_code', 'customer_name', 'brand_code', 'rate_pcs', 'rate_kz',
-      'pic_or_kg', 'total_rs'
+      'pic_or_kg', 'total_rs', 'is_urgent'
     ];
     const placeholders = fields.map(() => '?').join(', ');
     const values = fields.map(field => (orderData[field] !== undefined && orderData[field] !== null) ? orderData[field] : null);
@@ -63,7 +71,7 @@ const SalesOrder = {
   },
 
   findAll: async () => {
-    await ensureSalesOrderBrandCodeColumn();
+    await ensureSalesOrderExtraColumns();
     const query = `
       SELECT so.*, c.contact_name as customer_name,
         CASE
@@ -76,6 +84,7 @@ const SalesOrder = {
       FROM sales_orders so
       LEFT JOIN contacts c ON so.customer_id = c.id
       ORDER BY 
+        COALESCE(so.is_urgent, 0) DESC,
         CASE
           WHEN so.initial_qty IS NULL THEN 1
           WHEN so.quantity_pcs = so.initial_qty THEN 1
@@ -91,7 +100,7 @@ const SalesOrder = {
   },
 
   findById: async (id) => {
-    await ensureSalesOrderBrandCodeColumn();
+    await ensureSalesOrderExtraColumns();
     const query = `
       SELECT so.*, c.contact_name as customer_name,
         CASE
@@ -110,7 +119,12 @@ const SalesOrder = {
   },
 
   update: async (id, orderData) => {
-    await ensureSalesOrderBrandCodeColumn();
+    await ensureSalesOrderExtraColumns();
+    if (orderData.is_urgent !== undefined || orderData.isUrgent !== undefined) {
+      const rawUrgent = orderData.is_urgent ?? orderData.isUrgent;
+      orderData.is_urgent = (rawUrgent === true || rawUrgent === 1 || rawUrgent === '1' || rawUrgent === 'true') ? 1 : 0;
+      delete orderData.isUrgent;
+    }
     // If initial_qty is provided, validate against already invoiced quantity
     if (orderData.initial_qty !== undefined && orderData.initial_qty !== null && orderData.initial_qty !== '') {
       const [existingRows] = await db.query(
@@ -477,7 +491,7 @@ const SalesOrder = {
 
     const whereClause = whereConditions.length > 0 ? `WHERE ${whereConditions.join(' AND ')}` : '';
 
-    await ensureSalesOrderBrandCodeColumn();
+    await ensureSalesOrderExtraColumns();
     // Count query
     const countQuery = `
       SELECT COUNT(DISTINCT so.id) as total 
@@ -526,6 +540,7 @@ const SalesOrder = {
       )
       ${whereClause}
       ORDER BY 
+        COALESCE(so.is_urgent, 0) DESC,
         CASE
           WHEN so.initial_qty IS NULL THEN 1
           WHEN so.quantity_pcs = so.initial_qty THEN 1

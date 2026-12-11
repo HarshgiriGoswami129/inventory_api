@@ -7,6 +7,7 @@ const ensurePurchaseInvoicePcsColumns = async () => {
     piPcsColumnsPromise = (async () => {
       const statements = [
         'ALTER TABLE purchase_invoices ADD COLUMN is_pcs TINYINT(1) NOT NULL DEFAULT 0',
+        'ALTER TABLE purchase_invoices ADD COLUMN is_wa TINYINT(1) NOT NULL DEFAULT 0',
         'ALTER TABLE purchase_invoice_items ADD COLUMN pcs_note VARCHAR(255) NULL',
       ];
       for (const sql of statements) {
@@ -14,7 +15,7 @@ const ensurePurchaseInvoicePcsColumns = async () => {
           await db.query(sql);
         } catch (err) {
           if (err && err.code !== 'ER_DUP_FIELDNAME' && !String(err.message || '').includes('Duplicate column')) {
-            console.warn('PI Pcs column init warning:', err.message);
+            console.warn('PI column init warning:', err.message);
           }
         }
       }
@@ -34,7 +35,7 @@ const PurchaseInvoice = {
       const allowedInvoiceFields = [
         'code_user', 'user', 'invoice_number', 'issue_date', 'due_date',
         'total_amount', 'balance_due', 'image_url',
-        'total_net_kg', 'balance_net_kg', 'material_type', 'is_pcs'
+        'total_net_kg', 'balance_net_kg', 'material_type', 'is_pcs', 'is_wa'
       ];
       const sanitizedInvoice = {};
       for (const field of allowedInvoiceFields) {
@@ -51,6 +52,15 @@ const PurchaseInvoice = {
         invoiceData.isPcs === true
       );
       sanitizedInvoice.is_pcs = isPcsInvoice ? 1 : 0;
+
+      const isWaSent = Boolean(
+        sanitizedInvoice.is_wa === true ||
+        sanitizedInvoice.is_wa === 1 ||
+        sanitizedInvoice.is_wa === '1' ||
+        sanitizedInvoice.is_wa === 'true' ||
+        invoiceData.isWa === true
+      );
+      sanitizedInvoice.is_wa = isWaSent ? 1 : 0;
 
       // Calculate total net kg from line items (always 0 in Pcs mode)
       const calcNetKg = isPcsInvoice
@@ -340,7 +350,7 @@ const PurchaseInvoice = {
       await connection.beginTransaction();
 
       // Step 1: Update the main invoice details (sanitize fields)
-      const allowedInvoiceFields = ['invoice_number', 'issue_date', 'due_date', 'image_url', 'code_user', 'user', 'is_pcs'];
+      const allowedInvoiceFields = ['invoice_number', 'issue_date', 'due_date', 'image_url', 'code_user', 'user', 'is_pcs', 'is_wa'];
       const sanitizedInvoice = {};
       for (const field of allowedInvoiceFields) {
         if (invoiceData[field] !== undefined) {
@@ -351,6 +361,11 @@ const PurchaseInvoice = {
       if (sanitizedInvoice.is_pcs !== undefined || invoiceData.isPcs !== undefined) {
         const flag = sanitizedInvoice.is_pcs ?? invoiceData.isPcs;
         sanitizedInvoice.is_pcs = (flag === true || flag === 1 || flag === '1' || flag === 'true') ? 1 : 0;
+      }
+
+      if (sanitizedInvoice.is_wa !== undefined || invoiceData.isWa !== undefined) {
+        const waFlag = sanitizedInvoice.is_wa ?? invoiceData.isWa;
+        sanitizedInvoice.is_wa = (waFlag === true || waFlag === 1 || waFlag === '1' || waFlag === 'true') ? 1 : 0;
       }
 
       const [existingInvMeta] = await connection.query(
