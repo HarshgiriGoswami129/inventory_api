@@ -28,6 +28,7 @@ const ensureSalesOrderExtraColumns = async () => {
 };
 
 ensureSalesOrderExtraColumns().catch(() => {});
+const ensureSalesOrderBrandCodeColumn = ensureSalesOrderExtraColumns;
 
 const SalesOrder = {
   create: async (orderData) => {
@@ -265,7 +266,7 @@ const SalesOrder = {
   },
 
   getValidCodeUserListForSalesInvoices: async () => {
-    await ensureSalesOrderBrandCodeColumn();
+    await ensureSalesOrderExtraColumns();
     const query = `
       SELECT
         CONCAT(i.item_code, i.user) as code_user,
