@@ -346,8 +346,12 @@ const SalesOrder = {
   },
 
   findJWQtyByItemCodeAndFinish: async (itemCode, finish) => {
+    const JobWork = require('./job_work_model');
+    if (JobWork.ensureReturnPetiColumns) {
+      await JobWork.ensureReturnPetiColumns();
+    }
     const query = `
-      SELECT ROUND(COALESCE(SUM(COALESCE(return_kg, 0) - COALESCE(peti_wt, 0)), 0), 3) AS jw_qty
+      SELECT ROUND(COALESCE(SUM(COALESCE(return_kg, 0) - COALESCE(return_peti_wt, peti_wt, 0)), 0), 3) AS jw_qty
       FROM job_work
       WHERE item_code = ? AND finish = ? AND return_kg IS NOT NULL
     `;

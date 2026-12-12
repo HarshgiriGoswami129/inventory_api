@@ -1,13 +1,48 @@
 const db = require('../config/db');
 
+let returnPetiColsPromise = null;
+const ensureJobWorkReturnPetiColumns = async () => {
+  if (!returnPetiColsPromise) {
+    returnPetiColsPromise = (async () => {
+      const cols = [
+        { name: 'return_peti', ddl: 'ALTER TABLE job_work ADD COLUMN return_peti INT(11) DEFAULT NULL' },
+        { name: 'return_peti_wt', ddl: 'ALTER TABLE job_work ADD COLUMN return_peti_wt DECIMAL(10,3) DEFAULT NULL' },
+      ];
+      for (const col of cols) {
+        try {
+          const [found] = await db.query(`SHOW COLUMNS FROM job_work LIKE '${col.name}'`);
+          if (!found || found.length === 0) {
+            await db.query(col.ddl);
+          }
+        } catch (err) {
+          if (!(err && (err.code === 'ER_DUP_FIELDNAME' || String(err.message || '').includes('Duplicate column')))) {
+            returnPetiColsPromise = null;
+            return false;
+          }
+        }
+      }
+      return true;
+    })();
+  }
+  return returnPetiColsPromise;
+};
+
+ensureJobWorkReturnPetiColumns().catch(() => {});
+
 const calculateJobWorkFields = (data) => {
   const avakKg = parseFloat(data.avak_kg) || 0;
   const noOfPeti = parseInt(data.no_of_peti) || 0;
   const petiWt = parseFloat(data.peti_wt) || 0;
   const netKg = Math.round((avakKg - petiWt) * 1000) / 1000;
-  
+
   const ratePerKg = parseFloat(data.rate_per_kg) || 0;
   const totalRs = Math.round(netKg * ratePerKg * 100) / 100;
+
+  const hasReturnPeti = data.return_peti !== undefined && data.return_peti !== null && data.return_peti !== '';
+  const returnPeti = hasReturnPeti ? (parseInt(data.return_peti, 10) || 0) : null;
+
+  const hasReturnPetiWt = data.return_peti_wt !== undefined && data.return_peti_wt !== null && data.return_peti_wt !== '';
+  const returnPetiWt = hasReturnPetiWt ? (Math.round((parseFloat(data.return_peti_wt) || 0) * 1000) / 1000) : null;
 
   let ghati = 0;
   let status = 'Pending';
@@ -15,7 +50,9 @@ const calculateJobWorkFields = (data) => {
   const hasReturnKg = data.return_kg !== undefined && data.return_kg !== null && data.return_kg !== '';
   if (hasReturnKg) {
     const returnKg = parseFloat(data.return_kg) || 0;
-    ghati = Math.round((avakKg - returnKg) * 1000) / 1000;
+    const effectiveReturnPetiWt = hasReturnPetiWt ? returnPetiWt : petiWt;
+    const netReturnedKg = returnKg - effectiveReturnPetiWt;
+    ghati = Math.round((netKg - netReturnedKg) * 1000) / 1000;
     if (ghati === 0) {
       status = 'OK'; // right mark
     } else if (ghati > 0 && ghati <= 0.300) {
@@ -30,8 +67,11 @@ const calculateJobWorkFields = (data) => {
 
   return {
     ...data,
+    no_of_peti: noOfPeti,
     net_kg: netKg,
     total_rs: totalRs,
+    return_peti: returnPeti,
+    return_peti_wt: returnPetiWt,
     ghati: ghati,
     status: status,
     return_kg: hasReturnKg ? parseFloat(data.return_kg) : null,
@@ -39,13 +79,16 @@ const calculateJobWorkFields = (data) => {
 };
 
 const JobWork = {
+  ensureReturnPetiColumns: ensureJobWorkReturnPetiColumns,
+
   create: async (jobWorkData) => {
+    await ensureJobWorkReturnPetiColumns();
     const calculated = calculateJobWorkFields(jobWorkData);
 
     const fields = [
       'date', 'item_code', 'finish', 'avak_kg', 'no_of_peti',
       'peti_wt', 'net_kg', 'rate_per_kg', 'total_rs',
-      'return_kg', 'ghati', 'status', 'created_by'
+      'return_kg', 'return_peti', 'return_peti_wt', 'ghati', 'status', 'created_by'
     ];
     const placeholders = fields.map(() => '?').join(', ');
     const values = fields.map(field => (calculated[field] !== undefined ? calculated[field] : null));
@@ -56,18 +99,21 @@ const JobWork = {
   },
 
   findAll: async () => {
+    await ensureJobWorkReturnPetiColumns();
     const query = 'SELECT * FROM job_work ORDER BY id DESC';
     const [rows] = await db.query(query);
     return rows;
   },
 
   findById: async (id) => {
+    await ensureJobWorkReturnPetiColumns();
     const query = 'SELECT * FROM job_work WHERE id = ?';
     const [rows] = await db.query(query, [id]);
     return rows[0];
   },
 
   findAllPaginated: async ({ page = 1, limit = 50, search = '' }) => {
+    await ensureJobWorkReturnPetiColumns();
     const offset = (page - 1) * limit;
 
     let whereConditions = [];
@@ -87,9 +133,11 @@ const JobWork = {
           CAST(rate_per_kg AS CHAR) LIKE ? OR
           CAST(total_rs AS CHAR) LIKE ? OR
           CAST(return_kg AS CHAR) LIKE ? OR
+          CAST(return_peti AS CHAR) LIKE ? OR
+          CAST(return_peti_wt AS CHAR) LIKE ? OR
           CAST(ghati AS CHAR) LIKE ?
         )`);
-        queryParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
+        queryParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
       });
     }
 
@@ -119,6 +167,7 @@ const JobWork = {
   },
 
   update: async (id, jobWorkData) => {
+    await ensureJobWorkReturnPetiColumns();
     const existing = await JobWork.findById(id);
     if (!existing) return 0;
 
@@ -128,7 +177,7 @@ const JobWork = {
     const allowedFields = [
       'date', 'item_code', 'finish', 'avak_kg', 'no_of_peti',
       'peti_wt', 'net_kg', 'rate_per_kg', 'total_rs',
-      'return_kg', 'ghati', 'status'
+      'return_kg', 'return_peti', 'return_peti_wt', 'ghati', 'status'
     ];
 
     const fieldsToUpdate = allowedFields.filter(field => calculated[field] !== undefined);
@@ -168,8 +217,9 @@ const JobWork = {
   },
 
   getJWQty: async (itemCode, finish) => {
+    await ensureJobWorkReturnPetiColumns();
     const query = `
-      SELECT ROUND(COALESCE(SUM(COALESCE(return_kg, 0) - COALESCE(peti_wt, 0)), 0), 3) AS jw_qty
+      SELECT ROUND(COALESCE(SUM(COALESCE(return_kg, 0) - COALESCE(return_peti_wt, peti_wt, 0)), 0), 3) AS jw_qty
       FROM job_work
       WHERE item_code = ? AND finish = ? AND return_kg IS NOT NULL
     `;
