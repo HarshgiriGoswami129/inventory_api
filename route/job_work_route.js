@@ -17,5 +17,6 @@ router.post('/deleteJobWork', checkPermission(permission), jobWorkController.del
 router.post('/batchUpdateJobWork', checkPermission(permission), jobWorkController.batchUpdateJobWork);
 router.post('/batchDeleteJobWork', checkPermission(permission), jobWorkController.batchDeleteJobWork);
 router.post('/getJWQty', checkPermission([...permission, 'sales_orders']), jobWorkController.getJWQty);
+router.post('/getJobWorkCustomers', checkPermission(permission), jobWorkController.getJobWorkCustomers);
 
 module.exports = router;

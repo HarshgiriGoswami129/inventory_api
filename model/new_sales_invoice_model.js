@@ -1575,6 +1575,32 @@ const Invoice = {
 
       const [invoiceRows] = await connection.query(sqlQuery, [customerId]);
 
+      // Step 1b: Fetch Job Work rows linked to this customer (via contacts.id matched by code, id, or contact_name)
+      let jobWorkRows = [];
+      try {
+        const [jwColRows] = await connection.query("SHOW COLUMNS FROM job_work LIKE 'customer_id'");
+        if (Array.isArray(jwColRows) && jwColRows.length > 0) {
+          const trimmedCid = String(customerId || '').trim();
+          const numCid = parseInt(trimmedCid, 10);
+          const [contactRows] = await connection.query(
+            "SELECT id FROM contacts WHERE type = 'Customer' AND (code = ? OR contact_name = ? OR id = ?) LIMIT 1",
+            [trimmedCid, trimmedCid, Number.isFinite(numCid) ? numCid : -1]
+          );
+          if (contactRows.length > 0) {
+            const [jwRows] = await connection.query(
+              `SELECT id, date, item_code, finish, description, avak_kg, no_of_peti, peti_wt, net_kg, rate_per_kg, total_rs, return_kg, return_peti, return_peti_wt, ghati, status
+               FROM job_work
+               WHERE customer_id = ?
+               ORDER BY COALESCE(NULLIF(date, ''), '1970-01-01') ASC, id ASC`,
+              [contactRows[0].id]
+            );
+            jobWorkRows = jwRows || [];
+          }
+        }
+      } catch (jwErr) {
+        console.warn('Could not load job_work rows for statement:', jwErr.message);
+      }
+
       // Step 2: Create the aging summary object with all 6 fields
       const agingSummary = {
         "current_balance": 0,
@@ -1615,9 +1641,10 @@ const Invoice = {
       // Return raw numeric values without rounding
       // Frontend will handle display formatting
 
-      // Step 4: Return both the list and the summary
+      // Step 4: Return both the list, job work list, and the summary
       return {
         invoice_list: invoiceRows,
+        job_work_list: jobWorkRows,
         aging_summary: agingSummary
       };
 

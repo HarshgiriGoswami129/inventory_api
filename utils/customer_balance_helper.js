@@ -146,10 +146,23 @@ async function recalculateCustomerBalances(identifier, existingConnection = null
       else if (tag === 'NO_2') recNo2 += absAmt;
     }
 
+    // Step 4b: Fetch Job Work charges (always posted as Debit to Customer No2 account)
+    let jwTotal = 0;
+    try {
+      const [jwColRows] = await conn.query("SHOW COLUMNS FROM job_work LIKE 'customer_id'");
+      if (Array.isArray(jwColRows) && jwColRows.length > 0) {
+        const [jwRows] = await conn.query(
+          'SELECT COALESCE(SUM(COALESCE(total_rs, 0)), 0) AS jw_total FROM job_work WHERE customer_id = ?',
+          [cId]
+        );
+        jwTotal = toNum(jwRows[0]?.jw_total);
+      }
+    } catch {}
+
     // Step 5: Exact ledger closing balances matching CustomerStatement
     const calcNo1 = round2(openingNo1 + invNo1 - recNo1);
-    const calcNo2 = round2(openingNo2 + invNo2 - recNo2);
-    const calcTotal = round2(openingBalance + invTotal - recTotal);
+    const calcNo2 = round2(openingNo2 + invNo2 + jwTotal - recNo2);
+    const calcTotal = round2(openingBalance + invTotal + jwTotal - recTotal);
 
     if (cdRows.length > 0) {
       await conn.query(

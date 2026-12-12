@@ -18,7 +18,7 @@ const validCustomerDetailColumns = new Set([
   'place_of_supply', 'reverse_charge', 'type_of_registration', 'total_amount',
   'notes', 'payment', 'date', 'order_follow_up', 'no_1', 'no_2', 'category_type',
   'opening_no_1', 'opening_no_2', 'opening_balance', 'opening_due_date',
-  'transport', 'flies', 'b2b', 'sales_type', 'brand_codes'
+  'transport', 'flies', 'b2b', 'sales_type', 'brand_codes', 'is_job_work'
 ]);
 
 const validSupplierDetailColumns = new Set([
@@ -84,6 +84,8 @@ const ensureContactExtraColumns = async () => {
         customerHasOpeningDueDate,
         supplierHasOpeningDueDate,
         receiptsHasAccountType,
+        customerHasIsJobWork,
+        jobWorkHasCustomerId,
         transport,
         flies,
         b2b,
@@ -105,6 +107,16 @@ const ensureContactExtraColumns = async () => {
           'account_type',
           'ALTER TABLE receipts ADD COLUMN account_type VARCHAR(20) DEFAULT NULL AFTER account_id'
         ),
+        ensureTableColumn(
+          'customer_details',
+          'is_job_work',
+          'ALTER TABLE customer_details ADD COLUMN is_job_work TINYINT(1) NOT NULL DEFAULT 0'
+        ),
+        ensureTableColumn(
+          'job_work',
+          'customer_id',
+          'ALTER TABLE job_work ADD COLUMN customer_id INT(11) DEFAULT NULL'
+        ),
         ...CUSTOMER_TEXT_EXTRA_COLS.map((col) =>
           ensureTableColumn(
             'customer_details',
@@ -121,29 +133,46 @@ const ensureContactExtraColumns = async () => {
         customerHasOpeningDueDate &&
         supplierHasOpeningDueDate &&
         receiptsHasAccountType &&
+        customerHasIsJobWork &&
+        jobWorkHasCustomerId &&
         CUSTOMER_TEXT_EXTRA_COLS.every((col) => customerExtraCols[col]);
       if (!allReady) {
         contactExtraColPromise = null;
       }
-      return { customerHasOpeningDueDate, supplierHasOpeningDueDate, receiptsHasAccountType, customerExtraCols };
+      return {
+        customerHasOpeningDueDate,
+        supplierHasOpeningDueDate,
+        receiptsHasAccountType,
+        customerHasIsJobWork,
+        jobWorkHasCustomerId,
+        customerExtraCols,
+      };
     })();
   }
   return contactExtraColPromise;
 };
 
-const getCustomerLedgerTotalSql = () => `
+const toJobWorkFlag = (val) =>
+  val === true || val === 1 || val === '1' || val === 'true' ? 1 : 0;
+
+const getCustomerLedgerTotalSql = ({ jobWorkHasCustomerId } = {}) => {
+  const jwAddSql = jobWorkHasCustomerId
+    ? "\n                  + COALESCE((SELECT SUM(COALESCE(jw.total_rs, 0)) FROM job_work jw WHERE jw.customer_id = c.id), 0)"
+    : '';
+  return `
             CASE 
               WHEN c.type = 'Customer' THEN 
                 ROUND(
                   COALESCE(cd.opening_balance, COALESCE(cd.opening_no_1, 0) + COALESCE(cd.opening_no_2, 0), 0)
-                  + COALESCE((SELECT SUM(COALESCE(i.grand_total, 0)) FROM invoices i WHERE i.customer_id = c.code), 0)
+                  + COALESCE((SELECT SUM(COALESCE(i.grand_total, 0)) FROM invoices i WHERE i.customer_id = c.code), 0)${jwAddSql}
                   - COALESCE((SELECT SUM(ABS(COALESCE(r.amount, 0))) FROM receipts r WHERE r.contact_id = c.id), 0),
                   2
                 )
               ELSE COALESCE(sd.total_amount, 0)
             END AS total_amount`;
+};
 
-const getCustomerLedgerSplitSql = ({ receiptsHasAccountType } = {}) => {
+const getCustomerLedgerSplitSql = ({ receiptsHasAccountType, jobWorkHasCustomerId } = {}) => {
   const accountTypeExpr = receiptsHasAccountType
     ? "UPPER(TRIM(COALESCE(r.account_type, '')))"
     : "''";
@@ -184,7 +213,11 @@ const getCustomerLedgerSplitSql = ({ receiptsHasAccountType } = {}) => {
               WHEN c.type = 'Customer' THEN
                 ROUND(
                   COALESCE(cd.opening_no_2, 0)
-                  + COALESCE((SELECT SUM(COALESCE(i.reference_no_2, 0)) FROM invoices i WHERE i.customer_id = c.code), 0)
+                  + COALESCE((SELECT SUM(COALESCE(i.reference_no_2, 0)) FROM invoices i WHERE i.customer_id = c.code), 0)${
+                    jobWorkHasCustomerId
+                      ? "\n                  + COALESCE((SELECT SUM(COALESCE(jw.total_rs, 0)) FROM job_work jw WHERE jw.customer_id = c.id), 0)"
+                      : ''
+                  }
                   - COALESCE((
                       SELECT SUM(ABS(COALESCE(r.amount, 0)))
                       FROM receipts r
@@ -200,6 +233,7 @@ const getCustomerLedgerSplitSql = ({ receiptsHasAccountType } = {}) => {
 const getOpeningDueDateSelectSql = ({
   customerHasOpeningDueDate,
   supplierHasOpeningDueDate,
+  customerHasIsJobWork,
   customerExtraCols = {},
 }) => {
   const openingDateSql =
@@ -215,7 +249,11 @@ const getOpeningDueDateSelectSql = ({
     customerExtraCols[col] ? `cd.${col} AS ${col}` : `NULL AS ${col}`
   ).join(', ');
 
-  return `${openingDateSql}, ${textExtraSql}`;
+  const isJobWorkSql = customerHasIsJobWork
+    ? 'COALESCE(cd.is_job_work, 0) AS is_job_work'
+    : '0 AS is_job_work';
+
+  return `${openingDateSql}, ${textExtraSql}, ${isJobWorkSql}`;
 };
 
 ensureContactExtraColumns().catch(() => {});
@@ -223,7 +261,7 @@ ensureContactExtraColumns().catch(() => {});
 const Contact = {
   // --- REWRITTEN create function ---
   create: async (contactData) => {
-    const { customerHasOpeningDueDate, supplierHasOpeningDueDate, customerExtraCols } = await ensureContactExtraColumns();
+    const { customerHasOpeningDueDate, supplierHasOpeningDueDate, customerHasIsJobWork, customerExtraCols } = await ensureContactExtraColumns();
     const { type, ...baseData } = contactData;
     const connection = await db.getConnection();
 
@@ -244,7 +282,7 @@ const Contact = {
           place_of_supply, reverse_charge, type_of_registration, total_amount,
           // ADD these new fields
           notes, payment, date, order_follow_up, no_1, no_2, opening_due_date,
-          transport, flies, b2b, sales_type, brand_codes
+          transport, flies, b2b, sales_type, brand_codes, is_job_work
         } = baseData.details || {};
 
         // Update the INSERT query
@@ -262,11 +300,13 @@ const Contact = {
         };
         const enabledExtraCols = CUSTOMER_TEXT_EXTRA_COLS.filter((col) => customerExtraCols[col]);
 
+        const isJobWorkVal = toJobWorkFlag(is_job_work ?? baseData.is_job_work ?? baseData.isJobWork);
         const customerCols = [
           'contact_id', 'credit_period', 'billing_address', 'delivery_address', 'gstin', 'pan',
           'place_of_supply', 'reverse_charge', 'type_of_registration', 'total_amount',
           'notes', 'payment', 'date', 'order_follow_up', 'no_1', 'no_2', 'opening_no_1', 'opening_no_2', 'opening_balance',
           ...(customerHasOpeningDueDate ? ['opening_due_date'] : []),
+          ...(customerHasIsJobWork ? ['is_job_work'] : []),
           ...enabledExtraCols,
         ];
         const customerVals = [
@@ -275,6 +315,7 @@ const Contact = {
           notes, payment, sanitizeDate(date), order_follow_up, no_1 !== undefined && no_1 !== "" ? no_1 : opNo1, no_2 !== undefined && no_2 !== "" ? no_2 : opNo2,
           opNo1, opNo2, opBal,
           ...(customerHasOpeningDueDate ? [opDueDate] : []),
+          ...(customerHasIsJobWork ? [isJobWorkVal] : []),
           ...enabledExtraCols.map((col) => extraColValues[col]),
         ];
         const customerQuery = `INSERT INTO customer_details (${customerCols.join(', ')}) VALUES (${customerCols.map(() => '?').join(', ')})`;
@@ -332,7 +373,7 @@ const Contact = {
   findById: async (id) => {
     const colState = await ensureContactExtraColumns();
     const openingDueDateSelect = getOpeningDueDateSelectSql(colState);
-    const totalAmountSql = getCustomerLedgerTotalSql();
+    const totalAmountSql = getCustomerLedgerTotalSql(colState);
     const splitSql = getCustomerLedgerSplitSql(colState);
     const query = `
         SELECT
@@ -372,7 +413,7 @@ const Contact = {
   findAll: async () => {
     const colState = await ensureContactExtraColumns();
     const openingDueDateSelect = getOpeningDueDateSelectSql(colState);
-    const totalAmountSql = getCustomerLedgerTotalSql();
+    const totalAmountSql = getCustomerLedgerTotalSql(colState);
     const splitSql = getCustomerLedgerSplitSql(colState);
     const query = `
         SELECT
@@ -427,7 +468,7 @@ const Contact = {
 
   update: async (id, updateData) => {
     const colState = await ensureContactExtraColumns();
-    const { customerHasOpeningDueDate, supplierHasOpeningDueDate, customerExtraCols } = colState;
+    const { customerHasOpeningDueDate, supplierHasOpeningDueDate, customerHasIsJobWork, customerExtraCols } = colState;
     const openingDueDateSelect = getOpeningDueDateSelectSql(colState);
     const connection = await db.getConnection();
 
@@ -462,13 +503,16 @@ const Contact = {
         for (const [key, value] of Object.entries(details)) {
           if (!validCustomerDetailColumns.has(key)) continue;
           if (key === 'opening_due_date' && !customerHasOpeningDueDate) continue;
+          if (key === 'is_job_work' && !customerHasIsJobWork) continue;
           if (CUSTOMER_TEXT_EXTRA_COLS.includes(key) && !customerExtraCols[key]) continue;
           const val =
             key === 'brand_codes'
               ? normalizeBrandCodesValue(value)
-              : dateFields.has(key)
-                ? sanitizeDate(value)
-                : value;
+              : key === 'is_job_work'
+                ? toJobWorkFlag(value)
+                : dateFields.has(key)
+                  ? sanitizeDate(value)
+                  : value;
 
           customerFields.push(`${key} = ?`);
           customerValues.push(val);
@@ -525,7 +569,7 @@ const Contact = {
 
       // Return the updated contact row with joined details (optional)
       // UPDATED query to select total_amount
-      const totalAmountSql = getCustomerLedgerTotalSql();
+      const totalAmountSql = getCustomerLedgerTotalSql(colState);
       const splitSql = getCustomerLedgerSplitSql(colState);
       const [rows] = await connection.query(
         `SELECT c.*, cd.credit_period, cd.billing_address, cd.delivery_address, cd.gstin, cd.pan, 
@@ -733,7 +777,7 @@ const Contact = {
     const total = countResult[0].total;
 
     // Data query
-    const totalAmountSql = getCustomerLedgerTotalSql();
+    const totalAmountSql = getCustomerLedgerTotalSql(colState);
     const splitSql = getCustomerLedgerSplitSql(colState);
     const dataQuery = `
       SELECT

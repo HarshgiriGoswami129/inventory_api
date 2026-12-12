@@ -168,6 +168,19 @@ const jobWorkController = {
       console.error('Error in getJWQty:', error);
       res.status(500).json({ success: false, message: 'Server Error', error: error.message });
     }
+  },
+
+  getJobWorkCustomers: async (req, res) => {
+    try {
+      const customers = await JobWork.getJobWorkCustomers();
+      res.status(200).json({
+        success: true,
+        data: customers
+      });
+    } catch (error) {
+      console.error('Error in getJobWorkCustomers:', error);
+      res.status(500).json({ success: false, message: 'Server Error', error: error.message });
+    }
   }
 };
 
