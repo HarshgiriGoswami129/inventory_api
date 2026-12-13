@@ -7,6 +7,7 @@ const ensureSalesOrderExtraColumns = async () => {
       const cols = [
         { name: 'brand_code', ddl: 'ALTER TABLE sales_orders ADD COLUMN brand_code VARCHAR(255) DEFAULT NULL' },
         { name: 'is_urgent', ddl: 'ALTER TABLE sales_orders ADD COLUMN is_urgent TINYINT(1) NOT NULL DEFAULT 0' },
+        { name: 'is_mw', ddl: 'ALTER TABLE sales_orders ADD COLUMN is_mw TINYINT(1) NOT NULL DEFAULT 0' },
       ];
       for (const col of cols) {
         try {
@@ -35,8 +36,12 @@ const SalesOrder = {
     await ensureSalesOrderExtraColumns();
     // Auto-set initial_qty to same value as quantity_pcs
     orderData.initial_qty = orderData.quantity_pcs || null;
+    const toTinyBool = (v) =>
+      v === true || v === 1 || v === '1' || v === 'true' ? 1 : 0;
     const rawUrgent = orderData.is_urgent ?? orderData.isUrgent;
-    orderData.is_urgent = (rawUrgent === true || rawUrgent === 1 || rawUrgent === '1' || rawUrgent === 'true') ? 1 : 0;
+    orderData.is_urgent = toTinyBool(rawUrgent);
+    const rawMw = orderData.is_mw ?? orderData.isMw;
+    orderData.is_mw = toTinyBool(rawMw);
 
     const round2 = (n) => Math.round((parseFloat(n) || 0) * 100) / 100;
     const round3 = (n) => Math.round((parseFloat(n) || 0) * 1000) / 1000;
@@ -73,7 +78,7 @@ const SalesOrder = {
       'pcs_ctn', 'kg_box', 'qty_ctn', 'total_kg', 'quantity_pcs',
       'order_stock', 'manufacturer_name', 'po_vr', 'note', 'invoice_status',
       'created_by', 'customer_code', 'customer_name', 'brand_code', 'rate_pcs', 'rate_kz',
-      'pic_or_kg', 'total_rs', 'is_urgent'
+      'pic_or_kg', 'total_rs', 'is_urgent', 'is_mw'
     ];
     const placeholders = fields.map(() => '?').join(', ');
     const values = fields.map(field => (orderData[field] !== undefined && orderData[field] !== null) ? orderData[field] : null);
@@ -148,6 +153,11 @@ const SalesOrder = {
       const rawUrgent = orderData.is_urgent ?? orderData.isUrgent;
       orderData.is_urgent = (rawUrgent === true || rawUrgent === 1 || rawUrgent === '1' || rawUrgent === 'true') ? 1 : 0;
       delete orderData.isUrgent;
+    }
+    if (orderData.is_mw !== undefined || orderData.isMw !== undefined) {
+      const rawMw = orderData.is_mw ?? orderData.isMw;
+      orderData.is_mw = (rawMw === true || rawMw === 1 || rawMw === '1' || rawMw === 'true') ? 1 : 0;
+      delete orderData.isMw;
     }
     // If initial_qty is provided, validate against already invoiced quantity
     if (orderData.initial_qty !== undefined && orderData.initial_qty !== null && orderData.initial_qty !== '') {
