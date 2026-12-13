@@ -38,13 +38,25 @@ const SalesOrder = {
     const rawUrgent = orderData.is_urgent ?? orderData.isUrgent;
     orderData.is_urgent = (rawUrgent === true || rawUrgent === 1 || rawUrgent === '1' || rawUrgent === 'true') ? 1 : 0;
 
+    const round2 = (n) => Math.round((parseFloat(n) || 0) * 100) / 100;
+    const round3 = (n) => Math.round((parseFloat(n) || 0) * 1000) / 1000;
+    if (orderData.kg_dzn !== undefined && orderData.kg_dzn !== null && orderData.kg_dzn !== '') {
+      orderData.kg_dzn = round3(orderData.kg_dzn);
+    }
+    if (orderData.rate_pcs !== undefined && orderData.rate_pcs !== null && orderData.rate_pcs !== '') {
+      orderData.rate_pcs = round2(orderData.rate_pcs);
+    }
+    if (orderData.total_kg !== undefined && orderData.total_kg !== null && orderData.total_kg !== '') {
+      orderData.total_kg = round3(orderData.total_kg);
+    }
+
     if (orderData.total_rs === undefined || orderData.total_rs === null || orderData.total_rs === '' || Number(orderData.total_rs) === 0) {
       const isPerKg = Number(orderData.pic_or_kg) === 1;
       const qty = parseFloat(orderData.initial_qty || orderData.quantity_pcs) || 0;
-      const ratePcs = parseFloat(orderData.rate_pcs) || 0;
+      const ratePcs = round2(orderData.rate_pcs);
       let totalKg = parseFloat(orderData.total_kg) || 0;
       if (totalKg === 0 && orderData.quantity_pcs && orderData.kg_dzn) {
-        totalKg = (parseFloat(orderData.kg_dzn) / 12) * parseFloat(orderData.quantity_pcs);
+        totalKg = round3((round3(orderData.kg_dzn) / 12) * parseFloat(orderData.quantity_pcs));
       }
       const rateKz = parseFloat(orderData.rate_kz) || 0;
       const calcTotal = isPerKg
@@ -121,6 +133,17 @@ const SalesOrder = {
 
   update: async (id, orderData) => {
     await ensureSalesOrderExtraColumns();
+    const round2 = (n) => Math.round((parseFloat(n) || 0) * 100) / 100;
+    const round3 = (n) => Math.round((parseFloat(n) || 0) * 1000) / 1000;
+    if (orderData.kg_dzn !== undefined && orderData.kg_dzn !== null && orderData.kg_dzn !== '') {
+      orderData.kg_dzn = round3(orderData.kg_dzn);
+    }
+    if (orderData.rate_pcs !== undefined && orderData.rate_pcs !== null && orderData.rate_pcs !== '') {
+      orderData.rate_pcs = round2(orderData.rate_pcs);
+    }
+    if (orderData.total_kg !== undefined && orderData.total_kg !== null && orderData.total_kg !== '') {
+      orderData.total_kg = round3(orderData.total_kg);
+    }
     if (orderData.is_urgent !== undefined || orderData.isUrgent !== undefined) {
       const rawUrgent = orderData.is_urgent ?? orderData.isUrgent;
       orderData.is_urgent = (rawUrgent === true || rawUrgent === 1 || rawUrgent === '1' || rawUrgent === 'true') ? 1 : 0;
@@ -157,9 +180,9 @@ const SalesOrder = {
           orderData.invoice_status = 'Uninvoiced';
         }
 
-        const effectiveKgDzn = orderData.kg_dzn !== undefined ? (parseFloat(orderData.kg_dzn) || 0) : (parseFloat(existing.kg_dzn) || 0);
+        const effectiveKgDzn = orderData.kg_dzn !== undefined ? round3(orderData.kg_dzn) : round3(existing.kg_dzn);
         if ((orderData.total_kg === undefined || orderData.total_kg === null || orderData.total_kg === '') && effectiveKgDzn > 0) {
-          orderData.total_kg = (effectiveKgDzn / 12) * newRemaining;
+          orderData.total_kg = round3((effectiveKgDzn / 12) * newRemaining);
         }
 
         const effectivePcsCtn = orderData.pcs_ctn !== undefined ? (parseFloat(orderData.pcs_ctn) || 0) : (parseFloat(existing.pcs_ctn) || 0);
@@ -169,9 +192,9 @@ const SalesOrder = {
 
         if (orderData.total_rs === undefined || orderData.total_rs === null || orderData.total_rs === '') {
           const isPerKg = Number(orderData.pic_or_kg ?? existing.pic_or_kg) === 1;
-          const effRatePcs = parseFloat(orderData.rate_pcs ?? existing.rate_pcs) || 0;
+          const effRatePcs = round2(orderData.rate_pcs ?? existing.rate_pcs);
           const effRateKz = parseFloat(orderData.rate_kz ?? existing.rate_kz) || 0;
-          const effTotalKg = parseFloat(orderData.total_kg) || (effectiveKgDzn > 0 ? (effectiveKgDzn / 12) * newRemaining : 0);
+          const effTotalKg = round3(orderData.total_kg) || (effectiveKgDzn > 0 ? round3((effectiveKgDzn / 12) * newRemaining) : 0);
           orderData.total_rs = isPerKg
             ? Math.round(effTotalKg * effRateKz * 100) / 100
             : Math.round(newInit * effRatePcs * 100) / 100;
@@ -186,10 +209,10 @@ const SalesOrder = {
     if (orderData.total_rs === undefined || orderData.total_rs === null || orderData.total_rs === '' || Number(orderData.total_rs) === 0) {
       const isPerKg = Number(orderData.pic_or_kg) === 1;
       const qty = parseFloat(orderData.quantity_pcs) || 0;
-      const ratePcs = parseFloat(orderData.rate_pcs) || 0;
+      const ratePcs = round2(orderData.rate_pcs);
       let totalKg = parseFloat(orderData.total_kg) || 0;
       if (totalKg === 0 && orderData.quantity_pcs && orderData.kg_dzn) {
-        totalKg = (parseFloat(orderData.kg_dzn) / 12) * parseFloat(orderData.quantity_pcs);
+        totalKg = round3((round3(orderData.kg_dzn) / 12) * parseFloat(orderData.quantity_pcs));
       }
       const rateKz = parseFloat(orderData.rate_kz) || 0;
       const calcTotal = isPerKg
