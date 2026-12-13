@@ -112,7 +112,7 @@ const SalesInvoice = {
     return rows;
   },
 
-  findUnfinishedFinishesByCustomerId: async (customerId, code_user) => {
+  findUnfinishedFinishesByCustomerId: async (customerId, code_user, includeInvoiced = false) => {
     try {
       const [cols] = await db.query("SHOW COLUMNS FROM sales_orders LIKE 'brand_code'");
       if (!cols || cols.length === 0) {
@@ -120,9 +120,9 @@ const SalesInvoice = {
       }
     } catch (e) {}
 
-    // Query 1: Get all unfinished sales orders for the customer
+    // Query 1: Get all unfinished sales orders for the customer (ordered newest first; deduplicate in JS to stay compatible with ONLY_FULL_GROUP_BY)
     const salesOrderQuery = `
-    SELECT DISTINCT
+    SELECT
       finish, 
       kg_box, 
       scrap,
@@ -135,15 +135,25 @@ const SalesInvoice = {
     WHERE (customer_id = ? OR customer_code = ?) 
       AND quantity_pcs > 0 
       AND (invoice_status IS NULL OR (invoice_status != 'Invoiced' AND invoice_status != 'completed'))
+    ORDER BY id DESC
   `;
 
-    let [salesOrders] = await db.query(salesOrderQuery, [customerId, customerId]);
+    const [rawUnfinished] = await db.query(salesOrderQuery, [customerId, customerId]);
+    const seenUnfinishedKeys = new Set();
+    let salesOrders = [];
+    for (const row of rawUnfinished) {
+      const key = `${String(row.finish || '').trim().toLowerCase()}|${parseFloat(row.scrap) || 0}|${parseFloat(row.rate_pcs) || 0}`;
+      if (!seenUnfinishedKeys.has(key)) {
+        seenUnfinishedKeys.add(key);
+        salesOrders.push(row);
+      }
+    }
 
-    // Fallback 1: If no unfinished sales orders found (e.g. order already fully invoiced or editing existing invoice),
-    // check all sales orders for this customer / code_user regardless of quantity_pcs / invoice_status
-    if (salesOrders.length === 0) {
+    // In Edit mode (or when no unfinished SOs remain), also include invoiced finishes
+    // from sales_orders so items like SS (Invoiced) remain selectable when ANT is still open.
+    if (includeInvoiced || salesOrders.length === 0) {
       const allSalesOrdersQuery = `
-        SELECT DISTINCT
+        SELECT
           finish, 
           kg_box, 
           scrap,
@@ -154,8 +164,30 @@ const SalesInvoice = {
           brand_code
         FROM sales_orders 
         WHERE (customer_id = ? OR customer_code = ?)
+        ORDER BY CASE WHEN quantity_pcs > 0 THEN 0 ELSE 1 END ASC, id DESC
       `;
-      [salesOrders] = await db.query(allSalesOrdersQuery, [customerId, customerId]);
+      const [allRows] = await db.query(allSalesOrdersQuery, [customerId, customerId]);
+      if (salesOrders.length === 0) {
+        const seenAllKeys = new Set();
+        for (const row of allRows) {
+          const finishKey = String(row.finish || '').trim().toLowerCase();
+          if (finishKey && !seenAllKeys.has(finishKey)) {
+            seenAllKeys.add(finishKey);
+            salesOrders.push(row);
+          }
+        }
+      } else {
+        const seenFinishes = new Set(
+          salesOrders.map((r) => String(r.finish || '').trim().toLowerCase()).filter(Boolean)
+        );
+        for (const row of allRows) {
+          const finishKey = String(row.finish || '').trim().toLowerCase();
+          if (finishKey && !seenFinishes.has(finishKey)) {
+            seenFinishes.add(finishKey);
+            salesOrders.push(row);
+          }
+        }
+      }
     }
 
     const searchCode = code_user || customerId || "";

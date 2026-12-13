@@ -241,7 +241,7 @@ const salesInvoiceController = {
   getUnfinishedFinishesForCustomer: async (req, res) => {
     try {
       // Input is 'code_user' which maps to customer_id
-      const { code_user } = req.body;
+      const { code_user, include_invoiced } = req.body;
 
       if (!code_user) {
         return res.status(400).json({
@@ -250,7 +250,11 @@ const salesInvoiceController = {
         });
       }
 
-      const unfinishedFinishes = await SalesInvoice.findUnfinishedFinishesByCustomerId(code_user);
+      const unfinishedFinishes = await SalesInvoice.findUnfinishedFinishesByCustomerId(
+        code_user,
+        undefined,
+        Boolean(include_invoiced)
+      );
 
       res.status(200).json({ success: true, data: unfinishedFinishes });
 
