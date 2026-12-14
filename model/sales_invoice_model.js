@@ -120,7 +120,7 @@ const SalesInvoice = {
       }
     } catch (e) {}
 
-    // Query 1: Get all unfinished sales orders for the customer (ordered newest first; deduplicate in JS to stay compatible with ONLY_FULL_GROUP_BY)
+    // Query 1: Get all unfinished sales orders for the customer (ordered newest first; deduplicate in JS while summing remaining quantity_pcs)
     const salesOrderQuery = `
     SELECT
       finish, 
@@ -130,7 +130,8 @@ const SalesInvoice = {
       pcs_box,
       note,
       rate_pcs,
-      brand_code
+      brand_code,
+      quantity_pcs
     FROM sales_orders 
     WHERE (customer_id = ? OR customer_code = ?) 
       AND quantity_pcs > 0 
@@ -139,13 +140,17 @@ const SalesInvoice = {
   `;
 
     const [rawUnfinished] = await db.query(salesOrderQuery, [customerId, customerId]);
-    const seenUnfinishedKeys = new Set();
+    const seenUnfinishedMap = new Map();
     let salesOrders = [];
     for (const row of rawUnfinished) {
       const key = `${String(row.finish || '').trim().toLowerCase()}|${parseFloat(row.scrap) || 0}|${parseFloat(row.rate_pcs) || 0}`;
-      if (!seenUnfinishedKeys.has(key)) {
-        seenUnfinishedKeys.add(key);
-        salesOrders.push(row);
+      const qty = parseFloat(row.quantity_pcs) || 0;
+      if (!seenUnfinishedMap.has(key)) {
+        const entry = { ...row, remaining_pcs: qty };
+        seenUnfinishedMap.set(key, entry);
+        salesOrders.push(entry);
+      } else {
+        seenUnfinishedMap.get(key).remaining_pcs += qty;
       }
     }
 
@@ -161,19 +166,27 @@ const SalesInvoice = {
           pcs_box,
           note,
           rate_pcs,
-          brand_code
+          brand_code,
+          quantity_pcs,
+          invoice_status
         FROM sales_orders 
         WHERE (customer_id = ? OR customer_code = ?)
         ORDER BY CASE WHEN quantity_pcs > 0 THEN 0 ELSE 1 END ASC, id DESC
       `;
       const [allRows] = await db.query(allSalesOrdersQuery, [customerId, customerId]);
+      const getEffectiveRem = (r) => {
+        const st = String(r.invoice_status || '').toLowerCase();
+        return (parseFloat(r.quantity_pcs) || 0) > 0 && st !== 'invoiced' && st !== 'completed'
+          ? parseFloat(r.quantity_pcs) || 0
+          : 0;
+      };
       if (salesOrders.length === 0) {
         const seenAllKeys = new Set();
         for (const row of allRows) {
           const finishKey = String(row.finish || '').trim().toLowerCase();
           if (finishKey && !seenAllKeys.has(finishKey)) {
             seenAllKeys.add(finishKey);
-            salesOrders.push(row);
+            salesOrders.push({ ...row, remaining_pcs: getEffectiveRem(row) });
           }
         }
       } else {
@@ -184,7 +197,7 @@ const SalesInvoice = {
           const finishKey = String(row.finish || '').trim().toLowerCase();
           if (finishKey && !seenFinishes.has(finishKey)) {
             seenFinishes.add(finishKey);
-            salesOrders.push(row);
+            salesOrders.push({ ...row, remaining_pcs: getEffectiveRem(row) });
           }
         }
       }
@@ -205,7 +218,8 @@ const SalesInvoice = {
           pcs_box, 
           '' as note, 
           rate_pcs,
-          '' as brand_code
+          '' as brand_code,
+          0 as remaining_pcs
         FROM inventory_items
         WHERE code_user = ? 
            OR code_user LIKE CONCAT(?, '_%') 
@@ -337,6 +351,7 @@ const SalesInvoice = {
 
       return {
         ...order,
+        remaining_pcs: Number(order.remaining_pcs) || 0,
         rate_pcs: orderRatePcs,
         description: orderDesc,
         pic_or_kg: orderPicKg,

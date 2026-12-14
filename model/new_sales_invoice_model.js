@@ -40,6 +40,85 @@ const resolveMasterItemCode = async (connection, rawCode) => {
   return null;
 };
 
+const parseScrapValue = (raw) => {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
+};
+
+const buildScrapKey = (scrapVal) =>
+  scrapVal === null ? 'any' : scrapVal.toFixed(2);
+
+const queryMatchingSalesOrders = async (
+  connection,
+  {
+    rawCode,
+    masterCode,
+    cleanFinish,
+    altFinish = null,
+    customerIdVal,
+    scrap = null,
+    onlyOpen = false,
+    preferOpenFirst = false,
+    forUpdate = false,
+  }
+) => {
+  const cleanItemCode = String(rawCode || '').trim();
+  const resolvedMaster = masterCode || cleanItemCode;
+  const parsedScrap = parseScrapValue(scrap);
+  const whereClauses = [
+    '(item_code = ? OR item_code = ? OR ? LIKE CONCAT(item_code, \'%\'))',
+    altFinish
+      ? '(finish = ? OR finish = ? OR LOWER(TRIM(COALESCE(finish, \'\'))) = LOWER(?))'
+      : '(finish = ? OR LOWER(TRIM(COALESCE(finish, \'\'))) = LOWER(?))',
+    '(customer_code = ? OR customer_id = ? OR customer_id LIKE CONCAT(\'%\', ?) OR ? LIKE CONCAT(\'%\', customer_code))',
+  ];
+  const params = [
+    cleanItemCode,
+    resolvedMaster,
+    cleanItemCode,
+    cleanFinish,
+    ...(altFinish ? [altFinish, cleanFinish] : [cleanFinish]),
+    customerIdVal,
+    customerIdVal,
+    customerIdVal,
+    customerIdVal,
+  ];
+
+  if (parsedScrap !== null) {
+    whereClauses.push('ABS(COALESCE(scrap, 0) - ?) < 0.01');
+    params.push(parsedScrap);
+  }
+  if (onlyOpen) {
+    whereClauses.push('quantity_pcs > 0');
+  }
+
+  const orderByParts = [];
+  if (preferOpenFirst) {
+    orderByParts.push('CASE WHEN quantity_pcs > 0 THEN 0 ELSE 1 END ASC');
+  }
+  orderByParts.push('id ASC');
+
+  const sql = `
+    SELECT id, order_number, order_date, customer_id, customer_code, customer_name,
+           item_code, finish, initial_qty, quantity_pcs, scrap, kg_dzn, pcs_ctn,
+           rate_pcs, rate_kz, pic_or_kg, total_kg, total_rs,
+           CASE
+             WHEN initial_qty IS NULL THEN 'Uninvoiced'
+             WHEN quantity_pcs = initial_qty THEN 'Uninvoiced'
+             WHEN quantity_pcs > 0 AND quantity_pcs < initial_qty THEN 'Partial'
+             WHEN quantity_pcs = 0 THEN 'Invoiced'
+             ELSE 'Uninvoiced'
+           END AS invoice_status
+    FROM sales_orders
+    WHERE ${whereClauses.join('\n      AND ')}
+    ORDER BY ${orderByParts.join(', ')}
+    ${forUpdate ? 'FOR UPDATE' : ''}
+  `;
+  const [rows] = await connection.query(sql, params);
+  return rows;
+};
+
 let initColumnsPromise = null;
 const Invoice = {
   initColumns: async () => {
@@ -310,33 +389,17 @@ const Invoice = {
           const cleanFinish = String(item_finish).replace(/\s*\(Scrap:.*?\)\s*/gi, '').trim();
           const cleanItemCode = String(item_code).trim();
           const customerIdVal = String(invoiceData.customer_id || '').trim();
-          const itemScrap = parseFloat(item.brass || item.scrap_lb || item.scrap) || null;
+          const itemScrap = parseScrapValue(item.brass ?? item.scrap_lb ?? item.scrap);
 
-          const [salesOrders] = await connection.query(`
-              SELECT id, quantity_pcs, initial_qty, scrap FROM sales_orders
-              WHERE (
-                item_code = ? 
-                OR item_code = ? 
-                OR ? LIKE CONCAT(item_code, '%')
-              ) 
-              AND (finish = ? OR LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?))
-              AND (
-                customer_code = ? 
-                OR customer_id = ? 
-                OR customer_id LIKE CONCAT('%', ?)
-                OR ? LIKE CONCAT('%', customer_code)
-              ) 
-              AND quantity_pcs > 0
-              ORDER BY 
-                CASE WHEN ? IS NOT NULL AND scrap = ? THEN 0 ELSE 1 END,
-                id ASC
-              FOR UPDATE
-          `, [
-            cleanItemCode, masterItemCode || cleanItemCode, cleanItemCode,
-            cleanFinish, cleanFinish,
-            customerIdVal, customerIdVal, customerIdVal, customerIdVal,
-            itemScrap, itemScrap
-          ]);
+          const salesOrders = await queryMatchingSalesOrders(connection, {
+            rawCode: cleanItemCode,
+            masterCode: masterItemCode,
+            cleanFinish,
+            customerIdVal,
+            scrap: itemScrap,
+            onlyOpen: true,
+            forUpdate: true,
+          });
 
           if (salesOrders && salesOrders.length > 0) {
             for (const order of salesOrders) {
@@ -358,17 +421,21 @@ const Invoice = {
             // If invoiced quantity exceeds total ordered quantity, mark as 'over_invoiced'
             // (do NOT throw an error — over-invoicing is allowed)
             if (total_pcs_to_invoice > 0) {
+              const overScrapSql = itemScrap !== null ? 'AND ABS(COALESCE(scrap, 0) - ?) < 0.01' : '';
+              const overParams = [
+                cleanItemCode, masterItemCode || cleanItemCode, cleanItemCode,
+                cleanFinish, cleanFinish,
+                customerIdVal, customerIdVal, customerIdVal, customerIdVal,
+                ...(itemScrap !== null ? [itemScrap] : []),
+              ];
               await connection.query(
                 `UPDATE sales_orders
                  SET invoice_status = 'over_invoiced'
                  WHERE (item_code = ? OR item_code = ? OR ? LIKE CONCAT(item_code, '%'))
                    AND (finish = ? OR LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?))
-                   AND (customer_code = ? OR customer_id = ? OR customer_id LIKE CONCAT('%', ?) OR ? LIKE CONCAT('%', customer_code))`,
-                [
-                  cleanItemCode, masterItemCode || cleanItemCode, cleanItemCode,
-                  cleanFinish, cleanFinish,
-                  customerIdVal, customerIdVal, customerIdVal, customerIdVal
-                ]
+                   AND (customer_code = ? OR customer_id = ? OR customer_id LIKE CONCAT('%', ?) OR ? LIKE CONCAT('%', customer_code))
+                   ${overScrapSql}`,
+                overParams
               );
             }
           }
@@ -459,10 +526,12 @@ const Invoice = {
 
           if (cleanFinish && pcs !== 0) {
             const masterCode = (await resolveMasterItemCode(connection, itemCode)) || itemCode;
-            const key = `${masterCode}|||${cleanFinish.toLowerCase()}`;
+            const scrapVal = parseScrapValue(line.brass ?? line.scrap_lb ?? line.scrap);
+            const scrapKey = buildScrapKey(scrapVal);
+            const key = `${masterCode}|||${cleanFinish.toLowerCase()}|||${scrapKey}`;
             orders[key] = (orders[key] || 0) + pcs;
             if (!orderMeta[key]) {
-              orderMeta[key] = { rawCode: itemCode, masterCode, cleanFinish };
+              orderMeta[key] = { rawCode: itemCode, masterCode, cleanFinish, scrap: scrapVal };
             }
           }
         }
@@ -524,27 +593,22 @@ const Invoice = {
         const itemCode = meta?.rawCode || fallbackCode;
         const masterItemCode = meta?.masterCode || (await resolveMasterItemCode(connection, itemCode));
         const cleanFinish = meta?.cleanFinish || fallbackFinish;
+        const itemScrap = meta?.scrap !== undefined ? meta.scrap : null;
 
         if (deltaPcs > 0) {
           let remaining = deltaPcs;
           const cleanItemCode = String(itemCode).trim();
           const customerIdVal = String(invoice.customer_id || '').trim();
 
-          const [salesOrders] = await connection.query(
-            `SELECT id, quantity_pcs, initial_qty
-             FROM sales_orders
-             WHERE (item_code = ? OR item_code = ? OR ? LIKE CONCAT(item_code, '%'))
-               AND (finish = ? OR LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?))
-               AND (customer_code = ? OR customer_id = ? OR customer_id LIKE CONCAT('%', ?) OR ? LIKE CONCAT('%', customer_code))
-               AND quantity_pcs > 0
-             ORDER BY id ASC
-             FOR UPDATE`,
-            [
-              cleanItemCode, masterItemCode || cleanItemCode, cleanItemCode,
-              cleanFinish, cleanFinish,
-              customerIdVal, customerIdVal, customerIdVal, customerIdVal
-            ]
-          );
+          const salesOrders = await queryMatchingSalesOrders(connection, {
+            rawCode: cleanItemCode,
+            masterCode: masterItemCode,
+            cleanFinish,
+            customerIdVal,
+            scrap: itemScrap,
+            onlyOpen: true,
+            forUpdate: true,
+          });
 
           for (const order of salesOrders) {
             if (remaining <= 0) break;
@@ -565,17 +629,21 @@ const Invoice = {
 
           if (remaining > 0) {
             if (invoiceData.allow_over_invoice) {
+              const overScrapSql = itemScrap !== null ? 'AND ABS(COALESCE(scrap, 0) - ?) < 0.01' : '';
+              const overParams = [
+                cleanItemCode, masterItemCode || cleanItemCode, cleanItemCode,
+                cleanFinish, cleanFinish,
+                customerIdVal, customerIdVal, customerIdVal, customerIdVal,
+                ...(itemScrap !== null ? [itemScrap] : []),
+              ];
               await connection.query(
                 `UPDATE sales_orders
                  SET invoice_status = 'over_invoiced'
                  WHERE (item_code = ? OR item_code = ? OR ? LIKE CONCAT(item_code, '%'))
                    AND (finish = ? OR LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?))
-                   AND (customer_code = ? OR customer_id = ? OR customer_id LIKE CONCAT('%', ?) OR ? LIKE CONCAT('%', customer_code))`,
-                [
-                  cleanItemCode, masterItemCode || cleanItemCode, cleanItemCode,
-                  cleanFinish, cleanFinish,
-                  customerIdVal, customerIdVal, customerIdVal, customerIdVal
-                ]
+                   AND (customer_code = ? OR customer_id = ? OR customer_id LIKE CONCAT('%', ?) OR ? LIKE CONCAT('%', customer_code))
+                   ${overScrapSql}`,
+                overParams
               );
             } else {
               throw new Error(`Insufficient quantity in sales orders for item ${itemCode}. Short by ${remaining} pcs.`);
@@ -586,20 +654,26 @@ const Invoice = {
           const cleanItemCode = String(itemCode).trim();
           const customerIdVal = String(invoice.customer_id || '').trim();
 
-          const [salesOrders] = await connection.query(
-            `SELECT id, quantity_pcs, initial_qty
-             FROM sales_orders
-             WHERE (item_code = ? OR item_code = ? OR ? LIKE CONCAT(item_code, '%'))
-               AND (finish = ? OR LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?))
-               AND (customer_code = ? OR customer_id = ? OR customer_id LIKE CONCAT('%', ?) OR ? LIKE CONCAT('%', customer_code))
-             ORDER BY id ASC
-             FOR UPDATE`,
-            [
-              cleanItemCode, masterItemCode || cleanItemCode, cleanItemCode,
-              cleanFinish, cleanFinish,
-              customerIdVal, customerIdVal, customerIdVal, customerIdVal
-            ]
-          );
+          let salesOrders = await queryMatchingSalesOrders(connection, {
+            rawCode: cleanItemCode,
+            masterCode: masterItemCode,
+            cleanFinish,
+            customerIdVal,
+            scrap: itemScrap,
+            onlyOpen: false,
+            forUpdate: true,
+          });
+          if (salesOrders.length === 0 && itemScrap !== null) {
+            salesOrders = await queryMatchingSalesOrders(connection, {
+              rawCode: cleanItemCode,
+              masterCode: masterItemCode,
+              cleanFinish,
+              customerIdVal,
+              scrap: null,
+              onlyOpen: false,
+              forUpdate: true,
+            });
+          }
 
           if (salesOrders.length === 0) {
             throw new Error(`Cannot restore quantity for item ${itemCode}: no matching sales orders found.`);
@@ -1076,22 +1150,31 @@ const Invoice = {
           const cleanFinish = String(itemFinish).replace(/\s*\(Scrap:.*?\)\s*/gi, '').trim();
           const cleanItemCode = String(itemCode).trim();
           const customerIdVal = String(invoice.customer_id || '').trim();
+          const itemScrap = parseScrapValue(item.brass ?? item.scrap_lb ?? item.scrap);
 
           let remainingRestore = totalPcs;
-          const [salesOrders] = await connection.query(
-            `SELECT id, quantity_pcs, initial_qty
-             FROM sales_orders
-             WHERE (item_code = ? OR item_code = ? OR ? LIKE CONCAT(item_code, '%'))
-               AND (finish = ? OR finish = ?)
-               AND (customer_code = ? OR customer_id = ? OR customer_id LIKE CONCAT('%', ?) OR ? LIKE CONCAT('%', customer_code))
-             ORDER BY id ASC
-             FOR UPDATE`,
-            [
-              cleanItemCode, masterItemCode || cleanItemCode, cleanItemCode,
-              cleanFinish, itemFinish,
-              customerIdVal, customerIdVal, customerIdVal, customerIdVal
-            ]
-          );
+          let salesOrders = await queryMatchingSalesOrders(connection, {
+            rawCode: cleanItemCode,
+            masterCode: masterItemCode,
+            cleanFinish,
+            altFinish: itemFinish,
+            customerIdVal,
+            scrap: itemScrap,
+            onlyOpen: false,
+            forUpdate: true,
+          });
+          if (salesOrders.length === 0 && itemScrap !== null) {
+            salesOrders = await queryMatchingSalesOrders(connection, {
+              rawCode: cleanItemCode,
+              masterCode: masterItemCode,
+              cleanFinish,
+              altFinish: itemFinish,
+              customerIdVal,
+              scrap: null,
+              onlyOpen: false,
+              forUpdate: true,
+            });
+          }
 
           for (const order of salesOrders) {
             if (remainingRestore <= 0) break;
@@ -1380,7 +1463,7 @@ const Invoice = {
       const oldAgg = {};
       if (invoice_id) {
         const [existingItems] = await connection.query(
-          'SELECT item_code, item_finish, total_pcs FROM invoice_items WHERE invoice_id = ?',
+          'SELECT item_code, item_finish, total_pcs, brass FROM invoice_items WHERE invoice_id = ?',
           [invoice_id]
         );
         for (const row of existingItems) {
@@ -1389,7 +1472,8 @@ const Invoice = {
           const pcs = toNum(row.total_pcs);
           if (!cleanCode || !cleanFinish || pcs === 0) continue;
           const resolvedCode = (await resolveMasterItemCode(connection, cleanCode)) || cleanCode;
-          const key = `${resolvedCode}|||${cleanFinish.toLowerCase()}`;
+          const scrapKey = buildScrapKey(parseScrapValue(row.brass));
+          const key = `${resolvedCode}|||${cleanFinish.toLowerCase()}|||${scrapKey}`;
           oldAgg[key] = (oldAgg[key] || 0) + pcs;
         }
       }
@@ -1403,14 +1487,16 @@ const Invoice = {
         if (!rawCode || !cleanFinish || pcs <= 0) continue;
 
         const resolvedCode = (await resolveMasterItemCode(connection, rawCode)) || rawCode;
-        const key = `${resolvedCode}|||${cleanFinish.toLowerCase()}`;
+        const parsedScrap = parseScrapValue(line.brass ?? line.scrap_lb ?? line.scrap);
+        const scrapKey = buildScrapKey(parsedScrap);
+        const key = `${resolvedCode}|||${cleanFinish.toLowerCase()}|||${scrapKey}`;
         if (!newAgg[key]) {
           newAgg[key] = {
             rawCode,
             resolvedCode,
             cleanFinish,
             totalPcs: 0,
-            scrap: parseFloat(line.brass ?? line.scrap_lb ?? line.scrap) || null,
+            scrap: parsedScrap,
           };
         }
         newAgg[key].totalPcs += pcs;
@@ -1422,49 +1508,15 @@ const Invoice = {
         const requiredPcs = invoice_id ? Math.max(0, info.totalPcs - oldPcs) : info.totalPcs;
         if (requiredPcs <= 0) continue;
 
-        const [orders] = await connection.query(
-          `SELECT id, order_number, order_date, customer_id, customer_code, customer_name,
-                  item_code, finish, initial_qty, quantity_pcs, scrap, kg_dzn, pcs_ctn,
-                  rate_pcs, rate_kz, pic_or_kg, total_kg, total_rs,
-                  CASE
-                    WHEN initial_qty IS NULL THEN 'Uninvoiced'
-                    WHEN quantity_pcs = initial_qty THEN 'Uninvoiced'
-                    WHEN quantity_pcs > 0 AND quantity_pcs < initial_qty THEN 'Partial'
-                    WHEN quantity_pcs = 0 THEN 'Invoiced'
-                    ELSE 'Uninvoiced'
-                  END AS invoice_status
-           FROM sales_orders
-           WHERE (
-             item_code = ?
-             OR item_code = ?
-             OR ? LIKE CONCAT(item_code, '%')
-           )
-           AND (finish = ? OR LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?))
-           AND (
-             customer_code = ?
-             OR customer_id = ?
-             OR customer_id LIKE CONCAT('%', ?)
-             OR ? LIKE CONCAT('%', customer_code)
-           )
-           ORDER BY
-             CASE WHEN quantity_pcs > 0 THEN 0 ELSE 1 END ASC,
-             CASE WHEN ? IS NULL AND ? IS NOT NULL AND scrap = ? THEN 0 ELSE 1 END ASC,
-             id ASC`,
-          [
-            info.rawCode,
-            info.resolvedCode,
-            info.rawCode,
-            info.cleanFinish,
-            info.cleanFinish,
-            customerIdVal,
-            customerIdVal,
-            customerIdVal,
-            customerIdVal,
-            invoice_id || null,
-            info.scrap,
-            info.scrap,
-          ]
-        );
+        const orders = await queryMatchingSalesOrders(connection, {
+          rawCode: info.rawCode,
+          masterCode: info.resolvedCode,
+          cleanFinish: info.cleanFinish,
+          customerIdVal,
+          scrap: info.scrap,
+          onlyOpen: false,
+          preferOpenFirst: true,
+        });
 
         const formatOrder = (o) => {
           const rem = toNum(o.quantity_pcs);
@@ -1490,6 +1542,7 @@ const Invoice = {
             item_code: info.resolvedCode,
             raw_item_code: info.rawCode,
             item_finish: info.cleanFinish,
+            scrap: info.scrap,
             customer_id: customerIdVal,
             si_total_qty: info.totalPcs,
             already_in_invoice_qty: oldPcs,
@@ -1521,6 +1574,7 @@ const Invoice = {
             item_code: info.resolvedCode,
             raw_item_code: info.rawCode,
             item_finish: info.cleanFinish,
+            scrap: info.scrap,
             customer_id: customerIdVal,
             si_total_qty: info.totalPcs,
             already_in_invoice_qty: oldPcs,
