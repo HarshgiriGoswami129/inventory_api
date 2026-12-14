@@ -61,62 +61,94 @@ const queryMatchingSalesOrders = async (
     onlyOpen = false,
     preferOpenFirst = false,
     forUpdate = false,
+    allowScrapFallback = true,
   }
 ) => {
   const cleanItemCode = String(rawCode || '').trim();
   const resolvedMaster = masterCode || cleanItemCode;
   const parsedScrap = parseScrapValue(scrap);
-  const whereClauses = [
-    '(item_code = ? OR item_code = ? OR ? LIKE CONCAT(item_code, \'%\'))',
-    altFinish
-      ? '(finish = ? OR finish = ? OR LOWER(TRIM(COALESCE(finish, \'\'))) = LOWER(?))'
-      : '(finish = ? OR LOWER(TRIM(COALESCE(finish, \'\'))) = LOWER(?))',
-    '(customer_code = ? OR customer_id = ? OR customer_id LIKE CONCAT(\'%\', ?) OR ? LIKE CONCAT(\'%\', customer_code))',
-  ];
-  const params = [
-    cleanItemCode,
-    resolvedMaster,
-    cleanItemCode,
-    cleanFinish,
-    ...(altFinish ? [altFinish, cleanFinish] : [cleanFinish]),
-    customerIdVal,
-    customerIdVal,
-    customerIdVal,
-    customerIdVal,
-  ];
 
-  if (parsedScrap !== null) {
-    whereClauses.push('ABS(COALESCE(scrap, 0) - ?) < 0.01');
-    params.push(parsedScrap);
+  const runQuery = async ({ scrapFilter = null, openOnly = onlyOpen }) => {
+    const whereClauses = [
+      '(item_code = ? OR item_code = ? OR ? LIKE CONCAT(item_code, \'%\'))',
+      altFinish
+        ? '(finish = ? OR finish = ? OR LOWER(TRIM(COALESCE(finish, \'\'))) = LOWER(?))'
+        : '(finish = ? OR LOWER(TRIM(COALESCE(finish, \'\'))) = LOWER(?))',
+      '(customer_code = ? OR customer_id = ? OR customer_id LIKE CONCAT(\'%\', ?) OR ? LIKE CONCAT(\'%\', customer_code))',
+    ];
+    const params = [
+      cleanItemCode,
+      resolvedMaster,
+      cleanItemCode,
+      cleanFinish,
+      ...(altFinish ? [altFinish, cleanFinish] : [cleanFinish]),
+      customerIdVal,
+      customerIdVal,
+      customerIdVal,
+      customerIdVal,
+    ];
+
+    if (scrapFilter !== null) {
+      whereClauses.push('ABS(COALESCE(scrap, 0) - ?) < 0.01');
+      params.push(scrapFilter);
+    }
+    if (openOnly) {
+      whereClauses.push('quantity_pcs > 0');
+    }
+
+    const orderByParts = [];
+    if (preferOpenFirst) {
+      orderByParts.push('CASE WHEN quantity_pcs > 0 THEN 0 ELSE 1 END ASC');
+    }
+    orderByParts.push('id ASC');
+
+    const sql = `
+      SELECT id, order_number, order_date, customer_id, customer_code, customer_name,
+             item_code, finish, initial_qty, quantity_pcs, scrap, kg_dzn, pcs_ctn,
+             rate_pcs, rate_kz, pic_or_kg, total_kg, total_rs,
+             CASE
+               WHEN initial_qty IS NULL THEN 'Uninvoiced'
+               WHEN quantity_pcs = initial_qty THEN 'Uninvoiced'
+               WHEN quantity_pcs > 0 AND quantity_pcs < initial_qty THEN 'Partial'
+               WHEN quantity_pcs = 0 THEN 'Invoiced'
+               ELSE 'Uninvoiced'
+             END AS invoice_status
+      FROM sales_orders
+      WHERE ${whereClauses.join('\n        AND ')}
+      ORDER BY ${orderByParts.join(', ')}
+      ${forUpdate ? 'FOR UPDATE' : ''}
+    `;
+    const [rows] = await connection.query(sql, params);
+    return rows;
+  };
+
+  // 1. Exact Customer + Item Code + Finish (+ Scrap when specified)
+  const exactRows = await runQuery({ scrapFilter: parsedScrap, openOnly: onlyOpen });
+  if (exactRows.length > 0 || parsedScrap === null || !allowScrapFallback) {
+    return exactRows;
   }
+
+  // 2. If onlyOpen=true returned 0 exact-scrap rows, verify whether any closed/invoiced
+  // SO already exists for that exact scrap — if so, keep scrap isolation intact and do not pull another scrap.
   if (onlyOpen) {
-    whereClauses.push('quantity_pcs > 0');
+    const anyExactRows = await runQuery({ scrapFilter: parsedScrap, openOnly: false });
+    if (anyExactRows.length > 0) {
+      return [];
+    }
   }
 
-  const orderByParts = [];
-  if (preferOpenFirst) {
-    orderByParts.push('CASE WHEN quantity_pcs > 0 THEN 0 ELSE 1 END ASC');
+  // 3. No SO exists at all for that exact scrap — fall back to Customer + Item Code + Finish
+  // when there is only 1 scrap variant (e.g. daily scrap rate changed between SO and SI).
+  const fallbackRows = await runQuery({ scrapFilter: null, openOnly: onlyOpen });
+  if (fallbackRows.length === 0) {
+    return [];
   }
-  orderByParts.push('id ASC');
-
-  const sql = `
-    SELECT id, order_number, order_date, customer_id, customer_code, customer_name,
-           item_code, finish, initial_qty, quantity_pcs, scrap, kg_dzn, pcs_ctn,
-           rate_pcs, rate_kz, pic_or_kg, total_kg, total_rs,
-           CASE
-             WHEN initial_qty IS NULL THEN 'Uninvoiced'
-             WHEN quantity_pcs = initial_qty THEN 'Uninvoiced'
-             WHEN quantity_pcs > 0 AND quantity_pcs < initial_qty THEN 'Partial'
-             WHEN quantity_pcs = 0 THEN 'Invoiced'
-             ELSE 'Uninvoiced'
-           END AS invoice_status
-    FROM sales_orders
-    WHERE ${whereClauses.join('\n      AND ')}
-    ORDER BY ${orderByParts.join(', ')}
-    ${forUpdate ? 'FOR UPDATE' : ''}
-  `;
-  const [rows] = await connection.query(sql, params);
-  return rows;
+  const openFallback = fallbackRows.filter((r) => (parseFloat(r.quantity_pcs) || 0) > 0);
+  const scopeRows = openFallback.length > 0 ? openFallback : fallbackRows;
+  const distinctScraps = new Set(
+    scopeRows.map((r) => buildScrapKey(parseScrapValue(r.scrap ?? 0)))
+  );
+  return distinctScraps.size <= 1 ? fallbackRows : [];
 };
 
 let initColumnsPromise = null;
@@ -418,25 +450,16 @@ const Invoice = {
               );
               total_pcs_to_invoice -= amount_to_subtract;
             }
-            // If invoiced quantity exceeds total ordered quantity, mark as 'over_invoiced'
+            // If invoiced quantity exceeds total ordered quantity, mark matched SOs as 'over_invoiced'
             // (do NOT throw an error — over-invoicing is allowed)
             if (total_pcs_to_invoice > 0) {
-              const overScrapSql = itemScrap !== null ? 'AND ABS(COALESCE(scrap, 0) - ?) < 0.01' : '';
-              const overParams = [
-                cleanItemCode, masterItemCode || cleanItemCode, cleanItemCode,
-                cleanFinish, cleanFinish,
-                customerIdVal, customerIdVal, customerIdVal, customerIdVal,
-                ...(itemScrap !== null ? [itemScrap] : []),
-              ];
-              await connection.query(
-                `UPDATE sales_orders
-                 SET invoice_status = 'over_invoiced'
-                 WHERE (item_code = ? OR item_code = ? OR ? LIKE CONCAT(item_code, '%'))
-                   AND (finish = ? OR LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?))
-                   AND (customer_code = ? OR customer_id = ? OR customer_id LIKE CONCAT('%', ?) OR ? LIKE CONCAT('%', customer_code))
-                   ${overScrapSql}`,
-                overParams
-              );
+              const matchedOrderIds = salesOrders.map((o) => o.id).filter(Boolean);
+              if (matchedOrderIds.length > 0) {
+                await connection.query(
+                  `UPDATE sales_orders SET invoice_status = 'over_invoiced' WHERE id IN (?)`,
+                  [matchedOrderIds]
+                );
+              }
             }
           }
         }
@@ -526,7 +549,7 @@ const Invoice = {
 
           if (cleanFinish && pcs !== 0) {
             const masterCode = (await resolveMasterItemCode(connection, itemCode)) || itemCode;
-            const scrapVal = parseScrapValue(line.brass ?? line.scrap_lb ?? line.scrap);
+            const scrapVal = parseScrapValue((line.brass ?? line.scrap_lb ?? line.scrap) ?? 0);
             const scrapKey = buildScrapKey(scrapVal);
             const key = `${masterCode}|||${cleanFinish.toLowerCase()}|||${scrapKey}`;
             orders[key] = (orders[key] || 0) + pcs;
@@ -629,22 +652,13 @@ const Invoice = {
 
           if (remaining > 0) {
             if (invoiceData.allow_over_invoice) {
-              const overScrapSql = itemScrap !== null ? 'AND ABS(COALESCE(scrap, 0) - ?) < 0.01' : '';
-              const overParams = [
-                cleanItemCode, masterItemCode || cleanItemCode, cleanItemCode,
-                cleanFinish, cleanFinish,
-                customerIdVal, customerIdVal, customerIdVal, customerIdVal,
-                ...(itemScrap !== null ? [itemScrap] : []),
-              ];
-              await connection.query(
-                `UPDATE sales_orders
-                 SET invoice_status = 'over_invoiced'
-                 WHERE (item_code = ? OR item_code = ? OR ? LIKE CONCAT(item_code, '%'))
-                   AND (finish = ? OR LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?))
-                   AND (customer_code = ? OR customer_id = ? OR customer_id LIKE CONCAT('%', ?) OR ? LIKE CONCAT('%', customer_code))
-                   ${overScrapSql}`,
-                overParams
-              );
+              const matchedOrderIds = salesOrders.map((o) => o.id).filter(Boolean);
+              if (matchedOrderIds.length > 0) {
+                await connection.query(
+                  `UPDATE sales_orders SET invoice_status = 'over_invoiced' WHERE id IN (?)`,
+                  [matchedOrderIds]
+                );
+              }
             } else {
               throw new Error(`Insufficient quantity in sales orders for item ${itemCode}. Short by ${remaining} pcs.`);
             }
@@ -1472,7 +1486,7 @@ const Invoice = {
           const pcs = toNum(row.total_pcs);
           if (!cleanCode || !cleanFinish || pcs === 0) continue;
           const resolvedCode = (await resolveMasterItemCode(connection, cleanCode)) || cleanCode;
-          const scrapKey = buildScrapKey(parseScrapValue(row.brass));
+          const scrapKey = buildScrapKey(parseScrapValue(row.brass ?? 0));
           const key = `${resolvedCode}|||${cleanFinish.toLowerCase()}|||${scrapKey}`;
           oldAgg[key] = (oldAgg[key] || 0) + pcs;
         }
@@ -1487,7 +1501,7 @@ const Invoice = {
         if (!rawCode || !cleanFinish || pcs <= 0) continue;
 
         const resolvedCode = (await resolveMasterItemCode(connection, rawCode)) || rawCode;
-        const parsedScrap = parseScrapValue(line.brass ?? line.scrap_lb ?? line.scrap);
+        const parsedScrap = parseScrapValue((line.brass ?? line.scrap_lb ?? line.scrap) ?? 0);
         const scrapKey = buildScrapKey(parsedScrap);
         const key = `${resolvedCode}|||${cleanFinish.toLowerCase()}|||${scrapKey}`;
         if (!newAgg[key]) {
