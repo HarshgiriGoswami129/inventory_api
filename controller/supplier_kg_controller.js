@@ -5,7 +5,8 @@ const { logUserActivity } = require('../utils/activityLogger');
 const supplierKGController = {
   createDeduction: async (req, res) => {
     try {
-      const { contact_id, date, net_kg, notes } = req.body;
+      const { contact_id, supplier2_id, transfer_contact_id, date, net_kg, notes, material_type } = req.body;
+      const partnerId = supplier2_id ?? transfer_contact_id ?? null;
       if (!contact_id) {
         return res.status(400).json({ success: false, message: 'Supplier is required' });
       }
@@ -15,9 +16,11 @@ const supplierKGController = {
 
       const result = await SupplierKGDeduction.create({
         contact_id,
+        supplier2_id: partnerId,
         date,
         net_kg,
-        notes
+        notes,
+        material_type
       });
 
       if (logUserActivity) {
@@ -26,7 +29,9 @@ const supplierKGController = {
             model_name: 'supplier_kg_deductions',
             action_type: 'CREATE',
             record_id: result.id,
-            description: `Deducted ${net_kg} Net KG for supplier ${contact_id}`
+            description: partnerId
+              ? `Transferred ${net_kg} Net KG (Both Cr) between suppliers ${contact_id} & ${partnerId}`
+              : `Deducted ${net_kg} Net KG for supplier ${contact_id}`
           });
         } catch (e) {
           console.warn('Activity log failed:', e.message);
@@ -35,7 +40,9 @@ const supplierKGController = {
 
       res.status(201).json({
         success: true,
-        message: 'Net KG deduction recorded successfully',
+        message: partnerId
+          ? 'Supplier-to-supplier Net KG transfer recorded successfully'
+          : 'Net KG deduction recorded successfully',
         data: result
       });
     } catch (error) {
@@ -84,6 +91,52 @@ const supplierKGController = {
     }
   },
 
+  updateDeduction: async (req, res) => {
+    try {
+      const id = req.params.id || req.body.id;
+      if (!id) {
+        return res.status(400).json({ success: false, message: 'Deduction ID is required' });
+      }
+      const { contact_id, supplier2_id, transfer_contact_id, date, net_kg, notes } = req.body;
+      const partnerId =
+        supplier2_id !== undefined
+          ? supplier2_id
+          : transfer_contact_id !== undefined
+            ? transfer_contact_id
+            : undefined;
+
+      const result = await SupplierKGDeduction.update(id, {
+        contact_id,
+        supplier2_id: partnerId,
+        date,
+        net_kg,
+        notes
+      });
+
+      if (logUserActivity) {
+        try {
+          await logUserActivity(req, {
+            model_name: 'supplier_kg_deductions',
+            action_type: 'UPDATE',
+            record_id: id,
+            description: `Updated Net KG deduction ${id}`
+          });
+        } catch (e) {
+          console.warn('Activity log failed:', e.message);
+        }
+      }
+
+      res.status(200).json({
+        success: true,
+        message: 'Net KG deduction updated and balances recalculated',
+        data: result
+      });
+    } catch (error) {
+      console.error('Error updating Net KG deduction:', error);
+      res.status(500).json({ success: false, message: error.message || 'Server Error' });
+    }
+  },
+
   deleteDeduction: async (req, res) => {
     try {
       const id = req.params.id || req.body.id;
@@ -113,6 +166,70 @@ const supplierKGController = {
       });
     } catch (error) {
       console.error('Error deleting Net KG deduction:', error);
+      res.status(500).json({ success: false, message: error.message || 'Server Error' });
+    }
+  },
+
+  batchDeleteDeductions: async (req, res) => {
+    try {
+      const { ids } = req.body;
+      if (!Array.isArray(ids) || ids.length === 0) {
+        return res.status(400).json({ success: false, message: 'ids array is required' });
+      }
+      const result = await SupplierKGDeduction.batchDelete(ids);
+
+      if (logUserActivity) {
+        try {
+          await logUserActivity(req, {
+            model_name: 'supplier_kg_deductions',
+            action_type: 'BATCH_DELETE',
+            record_id: null,
+            description: `Batch deleted ${result.deletedCount} Net KG deduction(s)`
+          });
+        } catch (e) {
+          console.warn('Activity log failed:', e.message);
+        }
+      }
+
+      res.status(200).json({
+        success: true,
+        message: `Successfully deleted ${result.deletedCount} Net KG deduction(s)`,
+        ...result
+      });
+    } catch (error) {
+      console.error('Error batch deleting Net KG deductions:', error);
+      res.status(500).json({ success: false, message: error.message || 'Server Error' });
+    }
+  },
+
+  deleteDeductionsByContact: async (req, res) => {
+    try {
+      const contact_id = req.body.contact_id || req.params.contact_id;
+      if (!contact_id) {
+        return res.status(400).json({ success: false, message: 'contact_id is required' });
+      }
+      const result = await SupplierKGDeduction.deleteByContactId(contact_id);
+
+      if (logUserActivity) {
+        try {
+          await logUserActivity(req, {
+            model_name: 'supplier_kg_deductions',
+            action_type: 'DELETE',
+            record_id: contact_id,
+            description: `Deleted all Net KG deductions for supplier ${contact_id}`
+          });
+        } catch (e) {
+          console.warn('Activity log failed:', e.message);
+        }
+      }
+
+      res.status(200).json({
+        success: true,
+        message: `Successfully deleted ${result.deletedCount} Net KG deduction(s) for supplier`,
+        ...result
+      });
+    } catch (error) {
+      console.error('Error deleting Net KG deductions by supplier:', error);
       res.status(500).json({ success: false, message: error.message || 'Server Error' });
     }
   },
