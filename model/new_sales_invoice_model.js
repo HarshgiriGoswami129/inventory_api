@@ -719,6 +719,54 @@ const Invoice = {
 
       // 2) Adjust master stock by delta (new - old)
       const stockKeys = new Set([...Object.keys(oldAgg.stock), ...Object.keys(newAgg.stock)]);
+      const toDateOnlyStr = (val) => {
+        if (!val) return '';
+        if (val instanceof Date && !isNaN(val.getTime())) {
+          const y = val.getFullYear();
+          const m = String(val.getMonth() + 1).padStart(2, '0');
+          const d = String(val.getDate()).padStart(2, '0');
+          return `${y}-${m}-${d}`;
+        }
+        return String(val).trim().split('T')[0].split(' ')[0];
+      };
+
+      const oldInvNum = String(invoice.invoice_number || '').trim();
+      const newInvNum = String(mainInvoiceData.invoice_number || invoice.invoice_number || '').trim();
+      const oldInvDateStr = toDateOnlyStr(invoice.invoice_date);
+      const newInvDateStr = toDateOnlyStr(mainInvoiceData.invoice_date || invoice.invoice_date);
+      const invMetaChanged =
+        oldInvNum &&
+        ((newInvNum && newInvNum !== oldInvNum) ||
+          (newInvDateStr && newInvDateStr !== oldInvDateStr));
+
+      if (invMetaChanged && stockKeys.size > 0) {
+        try {
+          const masterCodeSet = new Set();
+          for (const rawKey of stockKeys) {
+            const resolved = await resolveMasterItemCode(connection, rawKey);
+            masterCodeSet.add(resolved || rawKey);
+          }
+          const masterCodes = Array.from(masterCodeSet).filter(Boolean);
+          if (masterCodes.length > 0) {
+            await connection.query(
+              `UPDATE stock_history
+               SET invoice_number = ?, movement_date = ?
+               WHERE invoice_type = 'SALES'
+                 AND invoice_number = ?
+                 AND item_code IN (?)`,
+              [
+                newInvNum || oldInvNum,
+                mainInvoiceData.invoice_date || invoice.invoice_date,
+                oldInvNum,
+                masterCodes,
+              ]
+            );
+          }
+        } catch (syncErr) {
+          console.warn('Stock history date/number sync skipped:', syncErr.message);
+        }
+      }
+
       for (const itemCode of stockKeys) {
         const oldStock = oldAgg.stock[itemCode] || { pcs: 0, kg: 0 };
         const newStock = newAgg.stock[itemCode] || { pcs: 0, kg: 0 };
