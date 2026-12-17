@@ -139,11 +139,12 @@ async function recalculateCustomerBalances(identifier, existingConnection = null
     let recNo2 = 0;
     let recTotal = 0;
     for (const r of receipts) {
-      const absAmt = Math.abs(toNum(r.amount));
-      recTotal += absAmt;
+      // Negative receipts (e.g. Debit Notes / Payouts) carry a minus sign and ADD to customer due balance
+      const signedAmt = toNum(r.amount);
+      recTotal += signedAmt;
       const tag = classifyReceiptTag(r);
-      if (tag === 'NO_1') recNo1 += absAmt;
-      else if (tag === 'NO_2') recNo2 += absAmt;
+      if (tag === 'NO_1') recNo1 += signedAmt;
+      else if (tag === 'NO_2') recNo2 += signedAmt;
     }
 
     // Step 4b: Fetch Job Work charges (always posted as Debit to Customer No2 account)
