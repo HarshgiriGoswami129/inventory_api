@@ -1,12 +1,120 @@
 const db = require('../config/db');
 
+let partyColPromise = null;
+let hasPartyCol = false;
+
+const ensurePartyColumn = async () => {
+  if (!partyColPromise) {
+    partyColPromise = (async () => {
+      try {
+        const [found] = await db.query("SHOW COLUMNS FROM stock_history LIKE 'party_name'");
+        if (found && found.length > 0) {
+          hasPartyCol = true;
+          return true;
+        }
+        await db.query('ALTER TABLE stock_history ADD COLUMN party_name VARCHAR(255) DEFAULT NULL AFTER invoice_number');
+        hasPartyCol = true;
+        return true;
+      } catch (err) {
+        if (err && (err.code === 'ER_DUP_FIELDNAME' || String(err.message || '').includes('Duplicate column'))) {
+          hasPartyCol = true;
+          return true;
+        }
+        partyColPromise = null;
+        return false;
+      }
+    })();
+  }
+  return partyColPromise;
+};
+
+ensurePartyColumn().catch(() => {});
+
+const resolvePartyName = async (conn, { invoiceType, partyIdentifier }) => {
+  const cleanId = partyIdentifier !== undefined && partyIdentifier !== null
+    ? String(partyIdentifier).trim()
+    : '';
+  if (!cleanId) return null;
+
+  const runner = conn || db;
+  const preferredType = invoiceType === 'SALES' ? 'Customer' : 'Supplier';
+  try {
+    const [rows] = await runner.query(
+      `SELECT contact_name, code
+       FROM contacts
+       WHERE code = ? OR contact_name = ? OR CAST(id AS CHAR) = ?
+       ORDER BY (type = ?) DESC, id DESC
+       LIMIT 1`,
+      [cleanId, cleanId, cleanId, preferredType]
+    );
+    if (rows && rows.length > 0) {
+      const name = rows[0].contact_name && String(rows[0].contact_name).trim();
+      const code = rows[0].code && String(rows[0].code).trim();
+      return name || code || cleanId;
+    }
+  } catch (err) {
+    // Fallback to raw identifier if lookup fails
+  }
+  return cleanId;
+};
+
+const getPartyNameSelectExpr = () => {
+  const lookupExpr = `
+    CASE
+      WHEN sh.invoice_type = 'SALES' AND NULLIF(TRIM(sh.invoice_number), '') IS NOT NULL THEN (
+        SELECT COALESCE(
+          NULLIF(TRIM((
+            SELECT c.contact_name
+            FROM contacts c
+            WHERE c.code = i.customer_id OR c.contact_name = i.customer_id OR CAST(c.id AS CHAR) = i.customer_id
+            ORDER BY (c.type = 'Customer') DESC, c.id DESC
+            LIMIT 1
+          )), ''),
+          NULLIF(TRIM(i.customer_id), '')
+        )
+        FROM invoices i
+        WHERE i.invoice_number = sh.invoice_number
+        ORDER BY i.id DESC
+        LIMIT 1
+      )
+      WHEN sh.invoice_type = 'PURCHASE' AND NULLIF(TRIM(sh.invoice_number), '') IS NOT NULL THEN (
+        SELECT COALESCE(
+          NULLIF(TRIM((
+            SELECT c.contact_name
+            FROM contacts c
+            WHERE c.code = pi.user OR c.contact_name = pi.user OR c.code = pi.code_user OR c.contact_name = pi.code_user
+            ORDER BY (c.type = 'Supplier') DESC, c.id DESC
+            LIMIT 1
+          )), ''),
+          NULLIF(TRIM(pi.user), ''),
+          NULLIF(TRIM(pi.code_user), '')
+        )
+        FROM purchase_invoices pi
+        WHERE pi.invoice_number = sh.invoice_number
+        ORDER BY pi.id DESC
+        LIMIT 1
+      )
+      ELSE NULL
+    END
+  `;
+  return hasPartyCol
+    ? `COALESCE(NULLIF(TRIM(sh.party_name), ''), ${lookupExpr}) AS party_name`
+    : `${lookupExpr} AS party_name`;
+};
+
 const StockHistory = {
-  create: async (data) => {
+  ensurePartyColumn,
+  hasPartyColumn: () => hasPartyCol,
+  resolvePartyName,
+
+  insertWithConnection: async (connection, data) => {
+    const runner = connection || db;
     const {
       item_code,
-      transaction_type, // 'CREDIT' or 'DEBIT'
-      invoice_type,     // 'PURCHASE' or 'SALES'
+      transaction_type,
+      invoice_type,
       invoice_number,
+      party_name,
       quantity_pcs,
       quantity_kg,
       movement_date,
@@ -14,13 +122,35 @@ const StockHistory = {
       user_id
     } = data;
 
+    if (hasPartyCol) {
+      const query = `
+        INSERT INTO stock_history
+        (item_code, transaction_type, invoice_type, invoice_number, party_name,
+         quantity_pcs, quantity_kg, movement_date, note, user_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `;
+      const values = [
+        item_code,
+        transaction_type,
+        invoice_type,
+        invoice_number || null,
+        party_name || null,
+        quantity_pcs || 0,
+        quantity_kg || 0,
+        movement_date,
+        note || null,
+        user_id || null
+      ];
+      const [result] = await runner.query(query, values);
+      return result.insertId;
+    }
+
     const query = `
-      INSERT INTO stock_history 
+      INSERT INTO stock_history
       (item_code, transaction_type, invoice_type, invoice_number,
        quantity_pcs, quantity_kg, movement_date, note, user_id)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
-
     const values = [
       item_code,
       transaction_type,
@@ -32,40 +162,46 @@ const StockHistory = {
       note || null,
       user_id || null
     ];
+    const [result] = await runner.query(query, values);
+    return result.insertId;
+  },
 
-    const [result] = await db.query(query, values);
-    return { id: result.insertId, ...data };
+  create: async (data) => {
+    await ensurePartyColumn();
+    const insertId = await StockHistory.insertWithConnection(db, data);
+    return { id: insertId, ...data };
   },
 
   findByItemCode: async (itemCode, filters = {}) => {
-    let whereClause = ' WHERE item_code = ?';
+    await ensurePartyColumn();
+    let whereClause = ' WHERE sh.item_code = ?';
     const values = [itemCode];
 
     if (filters.start_date) {
-      whereClause += ' AND movement_date >= ?';
+      whereClause += ' AND sh.movement_date >= ?';
       values.push(filters.start_date);
     }
 
     if (filters.end_date) {
-      whereClause += ' AND movement_date <= ?';
+      whereClause += ' AND sh.movement_date <= ?';
       values.push(filters.end_date);
     }
 
     if (filters.transaction_type) {
-      whereClause += ' AND transaction_type = ?';
+      whereClause += ' AND sh.transaction_type = ?';
       values.push(filters.transaction_type);
     }
 
     if (filters.invoice_type) {
-      whereClause += ' AND invoice_type = ?';
+      whereClause += ' AND sh.invoice_type = ?';
       values.push(filters.invoice_type);
     }
 
     // Count query for pagination
-    const [countResult] = await db.query('SELECT COUNT(*) as total FROM stock_history' + whereClause, values);
+    const [countResult] = await db.query('SELECT COUNT(*) as total FROM stock_history sh' + whereClause, values);
     const total = countResult[0].total;
 
-    let query = 'SELECT * FROM stock_history' + whereClause + ' ORDER BY movement_date DESC, created_at DESC';
+    let query = `SELECT sh.*, ${getPartyNameSelectExpr()} FROM stock_history sh${whereClause} ORDER BY sh.movement_date DESC, sh.created_at DESC`;
     const dataValues = [...values];
 
     if (filters.limit) {
@@ -83,35 +219,36 @@ const StockHistory = {
   },
 
   findAll: async (filters = {}) => {
-    let query = 'SELECT * FROM stock_history WHERE 1=1';
+    await ensurePartyColumn();
+    let query = `SELECT sh.*, ${getPartyNameSelectExpr()} FROM stock_history sh WHERE 1=1`;
     const values = [];
 
     if (filters.item_code) {
-      query += ' AND item_code = ?';
+      query += ' AND sh.item_code = ?';
       values.push(filters.item_code);
     }
 
     if (filters.start_date) {
-      query += ' AND movement_date >= ?';
+      query += ' AND sh.movement_date >= ?';
       values.push(filters.start_date);
     }
 
     if (filters.end_date) {
-      query += ' AND movement_date <= ?';
+      query += ' AND sh.movement_date <= ?';
       values.push(filters.end_date);
     }
 
     if (filters.transaction_type) {
-      query += ' AND transaction_type = ?';
+      query += ' AND sh.transaction_type = ?';
       values.push(filters.transaction_type);
     }
 
     if (filters.invoice_type) {
-      query += ' AND invoice_type = ?';
+      query += ' AND sh.invoice_type = ?';
       values.push(filters.invoice_type);
     }
 
-    query += ' ORDER BY movement_date DESC, created_at DESC';
+    query += ' ORDER BY sh.movement_date DESC, sh.created_at DESC';
 
     if (filters.limit) {
       query += ' LIMIT ?';

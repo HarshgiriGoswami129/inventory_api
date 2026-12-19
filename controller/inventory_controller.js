@@ -58,9 +58,10 @@ const resolveBaseRateForAdjustment = (oldRecord) => {
   const hasStoredBase = oldRecord.base_rate_pcs !== null && oldRecord.base_rate_pcs !== undefined;
   const storedBase = toNum(oldRecord.base_rate_pcs);
   const currentRate = toNum(oldRecord.rate_pcs);
+  const hasExistingAdjustment = Boolean(oldRecord.rate_adjustment && String(oldRecord.rate_adjustment).trim() !== '');
 
   // Legacy recovery: some migrated rows have base_rate_pcs = 0 while current rate is non-zero.
-  const looksLegacyBroken = hasStoredBase && storedBase === 0 && currentRate !== 0;
+  const looksLegacyBroken = hasStoredBase && storedBase === 0 && currentRate !== 0 && !hasExistingAdjustment;
 
   if (!hasStoredBase || looksLegacyBroken) {
     return { baseRate: currentRate, shouldPersistBase: true };
@@ -127,13 +128,17 @@ const applyRateFieldsForExistingItemUpdate = (payload, oldRecord) => {
     return;
   }
 
-  // Case 2: User changed only base rate.
+  // Case 2: User changed only base rate (preserve any existing rate_adjustment and recalculate rate_pcs).
   if (hasBaseInput) {
     // Only sync rate fields when base actually changed, so full-row updates don't reset values accidentally.
     if (incomingBaseRate !== resolvedBaseRate || shouldPersistBase) {
+      const { calculatedRatePcs, normalizedAdjustment } = applyRateAdjustment({
+        baseRate: incomingBaseRate,
+        rawAdjustment: oldRecord.rate_adjustment
+      });
       payload.base_rate_pcs = incomingBaseRate;
-      payload.rate_adjustment = null;
-      payload.rate_pcs = incomingBaseRate;
+      payload.rate_adjustment = normalizedAdjustment;
+      payload.rate_pcs = calculatedRatePcs;
     } else {
       delete payload.base_rate_pcs;
     }

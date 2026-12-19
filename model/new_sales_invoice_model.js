@@ -1,5 +1,6 @@
 const db = require('../config/db'); // Assuming you have a db config file
 const { recalculateCustomerBalances } = require('../utils/customer_balance_helper');
+const StockHistory = require('./stock_history_model');
 
 const resolveMasterItemCode = async (connection, rawCode) => {
   if (!rawCode) return null;
@@ -177,6 +178,7 @@ const Invoice = {
             await db.query(sql);
           } catch (e) {}
         }
+        await StockHistory.ensurePartyColumn();
       })();
     }
     return initColumnsPromise;
@@ -369,6 +371,10 @@ const Invoice = {
       }
 
       // 5. Update master stock (PCS & KG) and sales orders, and record stock history
+      const salesPartyName = await StockHistory.resolvePartyName(connection, {
+        invoiceType: 'SALES',
+        partyIdentifier: invoiceData.customer_id
+      });
       for (const item of invoiceItems) {
         const { item_code, item_finish, total_pcs, net_kg } = item;
 
@@ -394,21 +400,18 @@ const Invoice = {
 
           try {
             // Insert stock history (DEBIT - stock out via sales invoice)
-            const historyQuery = `
-              INSERT INTO stock_history
-              (item_code, transaction_type, invoice_type, invoice_number,
-               quantity_pcs, quantity_kg, movement_date, note, user_id)
-              VALUES (?, 'DEBIT', 'SALES', ?, ?, ?, ?, ?, ?)
-            `;
-            await connection.query(historyQuery, [
-              masterItemCode,
-              invoiceData.invoice_number || null,
-              total_pcs,
-              totalKg,
-              invoiceData.invoice_date || new Date(),
-              null,
-              invoiceData.created_by || null
-            ]);
+            await StockHistory.insertWithConnection(connection, {
+              item_code: masterItemCode,
+              transaction_type: 'DEBIT',
+              invoice_type: 'SALES',
+              invoice_number: invoiceData.invoice_number || null,
+              party_name: salesPartyName,
+              quantity_pcs: total_pcs,
+              quantity_kg: totalKg,
+              movement_date: invoiceData.invoice_date || new Date(),
+              note: null,
+              user_id: invoiceData.created_by || null
+            });
           } catch (historyErr) {
             console.warn(`Stock history insert skipped for item ${masterItemCode}:`, historyErr.message);
           }
@@ -730,6 +733,11 @@ const Invoice = {
         return String(val).trim().split('T')[0].split(' ')[0];
       };
 
+      const salesPartyName = await StockHistory.resolvePartyName(connection, {
+        invoiceType: 'SALES',
+        partyIdentifier: mainInvoiceData.customer_id || invoice.customer_id
+      });
+
       const oldInvNum = String(invoice.invoice_number || '').trim();
       const newInvNum = String(mainInvoiceData.invoice_number || invoice.invoice_number || '').trim();
       const oldInvDateStr = toDateOnlyStr(invoice.invoice_date);
@@ -737,7 +745,8 @@ const Invoice = {
       const invMetaChanged =
         oldInvNum &&
         ((newInvNum && newInvNum !== oldInvNum) ||
-          (newInvDateStr && newInvDateStr !== oldInvDateStr));
+          (newInvDateStr && newInvDateStr !== oldInvDateStr) ||
+          Boolean(mainInvoiceData.customer_id && mainInvoiceData.customer_id !== invoice.customer_id));
 
       if (invMetaChanged && stockKeys.size > 0) {
         try {
@@ -748,18 +757,21 @@ const Invoice = {
           }
           const masterCodes = Array.from(masterCodeSet).filter(Boolean);
           if (masterCodes.length > 0) {
+            const setPartySql = StockHistory.hasPartyColumn() ? ', party_name = ?' : '';
+            const updateParams = [
+              newInvNum || oldInvNum,
+              mainInvoiceData.invoice_date || invoice.invoice_date,
+              ...(StockHistory.hasPartyColumn() ? [salesPartyName] : []),
+              oldInvNum,
+              masterCodes,
+            ];
             await connection.query(
               `UPDATE stock_history
-               SET invoice_number = ?, movement_date = ?
+               SET invoice_number = ?, movement_date = ?${setPartySql}
                WHERE invoice_type = 'SALES'
                  AND invoice_number = ?
                  AND item_code IN (?)`,
-              [
-                newInvNum || oldInvNum,
-                mainInvoiceData.invoice_date || invoice.invoice_date,
-                oldInvNum,
-                masterCodes,
-              ]
+              updateParams
             );
           }
         } catch (syncErr) {
@@ -791,22 +803,18 @@ const Invoice = {
           const transactionType = (deltaPcs > 0 || (deltaPcs === 0 && deltaKg > 0)) ? 'DEBIT' : 'CREDIT';
 
           try {
-            await connection.query(
-              `INSERT INTO stock_history
-              (item_code, transaction_type, invoice_type, invoice_number,
-               quantity_pcs, quantity_kg, movement_date, note, user_id)
-              VALUES (?, ?, 'SALES', ?, ?, ?, ?, ?, ?)`,
-              [
-                masterItemCode,
-                transactionType,
-                mainInvoiceData.invoice_number || invoice.invoice_number || null,
-                qtyPcs,
-                qtyKg,
-                mainInvoiceData.invoice_date || invoice.invoice_date || new Date(),
-                'Invoice update stock adjustment',
-                mainInvoiceData.updated_by || null
-              ]
-            );
+            await StockHistory.insertWithConnection(connection, {
+              item_code: masterItemCode,
+              transaction_type: transactionType,
+              invoice_type: 'SALES',
+              invoice_number: mainInvoiceData.invoice_number || invoice.invoice_number || null,
+              party_name: salesPartyName,
+              quantity_pcs: qtyPcs,
+              quantity_kg: qtyKg,
+              movement_date: mainInvoiceData.invoice_date || invoice.invoice_date || new Date(),
+              note: 'Invoice update stock adjustment',
+              user_id: mainInvoiceData.updated_by || null
+            });
           } catch (historyErr) {
             console.warn(`Stock history update insert skipped for item ${masterItemCode}:`, historyErr.message);
           }
@@ -1077,6 +1085,9 @@ const Invoice = {
   },
 
   undoInvoice: async (id, undoByUserId = null, undoReason = null, existingConnection = null) => {
+    if (!existingConnection) {
+      await StockHistory.ensurePartyColumn();
+    }
     const connection = existingConnection || await db.getConnection();
     const shouldManageTransaction = !existingConnection;
     try {
@@ -1186,21 +1197,22 @@ const Invoice = {
           );
 
           try {
-            await connection.query(
-              `INSERT INTO stock_history
-              (item_code, transaction_type, invoice_type, invoice_number,
-               quantity_pcs, quantity_kg, movement_date, note, user_id)
-              VALUES (?, 'CREDIT', 'SALES', ?, ?, ?, ?, ?, ?)`,
-              [
-                masterItemCode,
-                invoice.invoice_number || null,
-                totalPcs,
-                totalKg,
-                new Date(),
-                undoReason || `Undo invoice ${invoice.invoice_number || id}`,
-                undoByUserId || null
-              ]
-            );
+            const undoPartyName = await StockHistory.resolvePartyName(connection, {
+              invoiceType: 'SALES',
+              partyIdentifier: invoice.customer_id
+            });
+            await StockHistory.insertWithConnection(connection, {
+              item_code: masterItemCode,
+              transaction_type: 'CREDIT',
+              invoice_type: 'SALES',
+              invoice_number: invoice.invoice_number || null,
+              party_name: undoPartyName,
+              quantity_pcs: totalPcs,
+              quantity_kg: totalKg,
+              movement_date: new Date(),
+              note: undoReason || `Undo invoice ${invoice.invoice_number || id}`,
+              user_id: undoByUserId || null
+            });
           } catch (historyErr) {
             console.warn(`Stock history undo insert skipped for item ${masterItemCode}:`, historyErr.message);
           }

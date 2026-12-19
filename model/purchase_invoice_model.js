@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const { recalculateSupplierPIBalances, recalculateSupplierKGBalances } = require('../utils/supplier_balance_helper');
+const StockHistory = require('./stock_history_model');
 
 let piPcsColumnsPromise = null;
 const ensurePurchaseInvoicePcsColumns = async () => {
@@ -27,6 +28,7 @@ const ensurePurchaseInvoicePcsColumns = async () => {
 const PurchaseInvoice = {
   createWithStockUpdate: async (invoiceData, lineItems, userCode, invoiceTotal) => {
     await ensurePurchaseInvoicePcsColumns();
+    await StockHistory.ensurePartyColumn();
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
@@ -196,21 +198,22 @@ const PurchaseInvoice = {
                 [itemCodeVal]
               );
               if (mRows.length > 0) {
-                const historyQuery = `
-                  INSERT INTO stock_history
-                  (item_code, transaction_type, invoice_type, invoice_number,
-                   quantity_pcs, quantity_kg, movement_date, note, user_id)
-                  VALUES (?, 'CREDIT', 'PURCHASE', ?, ?, ?, ?, ?, ?)
-                `;
-                await connection.query(historyQuery, [
-                  itemCodeVal,
-                  sanitizedInvoice.invoice_number || null,
-                  totalPcs,
-                  totalKg,
-                  sanitizedInvoice.issue_date || new Date(),
-                  null,
-                  invoiceData.created_by || null
-                ]);
+                const supplierPartyName = await StockHistory.resolvePartyName(connection, {
+                  invoiceType: 'PURCHASE',
+                  partyIdentifier: sanitizedInvoice.user || sanitizedInvoice.code_user || userCode
+                });
+                await StockHistory.insertWithConnection(connection, {
+                  item_code: itemCodeVal,
+                  transaction_type: 'CREDIT',
+                  invoice_type: 'PURCHASE',
+                  invoice_number: sanitizedInvoice.invoice_number || null,
+                  party_name: supplierPartyName,
+                  quantity_pcs: totalPcs,
+                  quantity_kg: totalKg,
+                  movement_date: sanitizedInvoice.issue_date || new Date(),
+                  note: null,
+                  user_id: invoiceData.created_by || null
+                });
               }
             } catch (historyErr) {
               console.log('Stock history insert skipped (non-master item or FK constraint):', historyErr.message);
@@ -726,6 +729,9 @@ const PurchaseInvoice = {
   },
 
   undoInvoice: async (id, undoByUserId = null, undoReason = null, existingConnection = null) => {
+    if (!existingConnection) {
+      await StockHistory.ensurePartyColumn();
+    }
     const connection = existingConnection || await db.getConnection();
     const shouldManageTransaction = !existingConnection;
     try {
@@ -788,21 +794,22 @@ const PurchaseInvoice = {
             [itemCode]
           );
           if (mRows.length > 0) {
-            await connection.query(
-              `INSERT INTO stock_history
-              (item_code, transaction_type, invoice_type, invoice_number,
-               quantity_pcs, quantity_kg, movement_date, note, user_id)
-              VALUES (?, 'DEBIT', 'PURCHASE', ?, ?, ?, ?, ?, ?)`,
-              [
-                itemCode,
-                invoice.invoice_number || null,
-                totalPcs,
-                totalKg,
-                new Date(),
-                undoReason || `Undo purchase invoice #${invoice.invoice_number || id}`,
-                undoByUserId || null
-              ]
-            );
+            const undoSupplierName = await StockHistory.resolvePartyName(connection, {
+              invoiceType: 'PURCHASE',
+              partyIdentifier: invoice.user || invoice.code_user
+            });
+            await StockHistory.insertWithConnection(connection, {
+              item_code: itemCode,
+              transaction_type: 'DEBIT',
+              invoice_type: 'PURCHASE',
+              invoice_number: invoice.invoice_number || null,
+              party_name: undoSupplierName,
+              quantity_pcs: totalPcs,
+              quantity_kg: totalKg,
+              movement_date: new Date(),
+              note: undoReason || `Undo purchase invoice #${invoice.invoice_number || id}`,
+              user_id: undoByUserId || null
+            });
           }
         } catch (historyErr) {
           console.log('Stock history undo insert skipped:', historyErr.message);
