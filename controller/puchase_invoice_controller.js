@@ -219,6 +219,7 @@ const purchaseInvoiceController = {
 
       const processedItems = processInvoiceItems(line_items, isPcsMode);
 
+      invoiceData.updated_by = req.user?.id || null;
       const updatedInvoice = await PurchaseInvoice.updateWithItems(
         id,
         invoiceData,

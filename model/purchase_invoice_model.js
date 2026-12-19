@@ -49,6 +49,238 @@ const ensurePurchaseInvoicePcsColumns = async () => {
   return piPcsColumnsPromise;
 };
 
+const cleanDelta = (val) => (Math.abs(val) < 1e-6 ? 0 : val);
+
+const toDateOnlyStr = (val) => {
+  if (!val) return '';
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    const y = val.getFullYear();
+    const m = String(val.getMonth() + 1).padStart(2, '0');
+    const d = String(val.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  return String(val).trim().split('T')[0].split(' ')[0];
+};
+
+const extractPurchaseItemStockMetrics = (row, isPcsInvoice) => {
+  const itemCode = String(row.code || row.item_code || '').trim();
+  const rawItemCode = String(row.item_code || row.code || '').trim();
+  const pcs = parseFloat(row.total_psc ?? row.quantity_pcs ?? row.pcs) || 0;
+  const kg = isPcsInvoice
+    ? 0
+    : (parseFloat(row.net_kg || row.total_kg || row.kg) || 0);
+  const boxQty = pcs > 0 ? pcs : kg;
+  const wtQty = isPcsInvoice ? 0 : (kg > 0 ? kg : pcs);
+  return {
+    itemCode,
+    rawItemCode,
+    finish: row.finish || '',
+    description: row.description || '',
+    pcs,
+    kg,
+    boxQty,
+    wtQty,
+  };
+};
+
+const aggregatePurchaseStock = (rows = [], isPcsInvoice = false) => {
+  const byCode = new Map();
+  const byInvTarget = new Map();
+
+  for (const row of rows) {
+    const m = extractPurchaseItemStockMetrics(row, isPcsInvoice);
+    if (!m.itemCode || (m.pcs === 0 && m.kg === 0)) continue;
+
+    if (!byCode.has(m.itemCode)) {
+      byCode.set(m.itemCode, { pcs: 0, kg: 0, boxQty: 0, wtQty: 0 });
+    }
+    const agg = byCode.get(m.itemCode);
+    agg.pcs += m.pcs;
+    agg.kg += m.kg;
+    agg.boxQty += m.boxQty;
+    agg.wtQty += m.wtQty;
+
+    const cleanFinish = m.finish ? String(m.finish).trim().replace(/\s+/g, '') : '';
+    const invKey = `${m.itemCode}|||${m.rawItemCode}|||${cleanFinish}`;
+    if (!byInvTarget.has(invKey)) {
+      byInvTarget.set(invKey, {
+        itemCode: m.itemCode,
+        rawItemCode: m.rawItemCode,
+        finish: m.finish || null,
+        description: m.description || null,
+        pcs: 0,
+        kg: 0,
+      });
+    }
+    const invAgg = byInvTarget.get(invKey);
+    invAgg.pcs += m.pcs;
+    invAgg.kg += m.kg;
+  }
+
+  return { byCode, byInvTarget };
+};
+
+const applyPurchaseStockAdjustments = async (
+  connection,
+  {
+    itemCode,
+    deltaPcs,
+    deltaKg,
+    deltaBoxQty,
+    deltaWtQty,
+    invoiceNumber,
+    partyName,
+    movementDate,
+    note,
+    userId,
+  }
+) => {
+  const pcsDelta = cleanDelta(deltaPcs);
+  const kgDelta = cleanDelta(deltaKg);
+  const boxDelta = cleanDelta(deltaBoxQty);
+  const wtDelta = cleanDelta(deltaWtQty);
+
+  if (pcsDelta !== 0 || kgDelta !== 0) {
+    await connection.query(
+      `UPDATE master_items
+       SET stock_quantity = stock_quantity + ?,
+           stock_kg       = COALESCE(stock_kg, 0) + ?
+       WHERE item_code = ?`,
+      [pcsDelta, kgDelta, itemCode]
+    );
+
+    try {
+      const [mRows] = await connection.query(
+        'SELECT item_code FROM master_items WHERE item_code = ? LIMIT 1',
+        [itemCode]
+      );
+      if (mRows.length > 0) {
+        const entries = [];
+        const hasOppositeSigns =
+          pcsDelta !== 0 &&
+          kgDelta !== 0 &&
+          ((pcsDelta > 0 && kgDelta < 0) || (pcsDelta < 0 && kgDelta > 0));
+
+        if (hasOppositeSigns) {
+          entries.push({
+            transaction_type: pcsDelta > 0 ? 'CREDIT' : 'DEBIT',
+            quantity_pcs: Math.abs(pcsDelta),
+            quantity_kg: 0,
+          });
+          entries.push({
+            transaction_type: kgDelta > 0 ? 'CREDIT' : 'DEBIT',
+            quantity_pcs: 0,
+            quantity_kg: Math.abs(kgDelta),
+          });
+        } else {
+          const isCredit = pcsDelta > 0 || (pcsDelta === 0 && kgDelta > 0);
+          entries.push({
+            transaction_type: isCredit ? 'CREDIT' : 'DEBIT',
+            quantity_pcs: Math.abs(pcsDelta),
+            quantity_kg: Math.abs(kgDelta),
+          });
+        }
+
+        for (const entry of entries) {
+          await StockHistory.insertWithConnection(connection, {
+            item_code: itemCode,
+            transaction_type: entry.transaction_type,
+            invoice_type: 'PURCHASE',
+            invoice_number: invoiceNumber || null,
+            party_name: partyName || null,
+            quantity_pcs: entry.quantity_pcs,
+            quantity_kg: entry.quantity_kg,
+            movement_date: movementDate || new Date(),
+            note: note || null,
+            user_id: userId || null,
+          });
+        }
+      }
+    } catch (historyErr) {
+      console.log('Stock history update insert skipped:', historyErr.message);
+    }
+  }
+
+  if (boxDelta !== 0) {
+    try {
+      await connection.query(
+        'UPDATE box_inventory SET box_quantity = box_quantity + ? WHERE box_name = ?',
+        [boxDelta, itemCode]
+      );
+    } catch (boxErr) {
+      console.log('Box inventory update skipped:', boxErr.message);
+    }
+  }
+
+  if (wtDelta !== 0) {
+    try {
+      await connection.query(
+        'UPDATE shrink_inventory SET shrink_quantity = shrink_quantity + ? WHERE shrink_name = ?',
+        [wtDelta, itemCode]
+      );
+    } catch (shrinkErr) {
+      console.log('Shrink inventory update skipped:', shrinkErr.message);
+    }
+
+    try {
+      await connection.query(
+        'UPDATE ld_inventory SET ld_quantity = ld_quantity + ? WHERE ld_name = ?',
+        [wtDelta, itemCode]
+      );
+    } catch (ldErr) {
+      console.log('LD inventory update skipped:', ldErr.message);
+    }
+  }
+};
+
+const syncSupplierInventoryDelta = async (
+  connection,
+  { supplierCode, itemCode, rawItemCode, finish, description, deltaPcs, deltaKg, userId }
+) => {
+  const pcsDelta = cleanDelta(deltaPcs);
+  const kgDelta = cleanDelta(deltaKg);
+  const cleanSupplier = String(supplierCode || '').trim();
+  if (!cleanSupplier || (pcsDelta === 0 && kgDelta === 0)) return;
+
+  const cleanFinish = finish ? String(finish).trim().replace(/\s+/g, '') : '';
+  const codeUser = cleanFinish ? `${itemCode}${cleanSupplier}_${cleanFinish}` : `${itemCode}${cleanSupplier}`;
+  const preferredRaw = rawItemCode || codeUser;
+
+  const [invRows] = await connection.query(
+    `SELECT id FROM inventory_items
+     WHERE code_user = ? OR code_user = ? OR (item_code = ? AND user = ?)
+     ORDER BY (code_user = ?) DESC, (code_user = ?) DESC, id ASC
+     LIMIT 1`,
+    [codeUser, preferredRaw, itemCode, cleanSupplier, codeUser, preferredRaw]
+  );
+
+  if (invRows.length > 0) {
+    await connection.query(
+      `UPDATE inventory_items
+       SET stock_quantity = stock_quantity + ?,
+           total_kg = total_kg + ?
+       WHERE id = ?`,
+      [pcsDelta, kgDelta, invRows[0].id]
+    );
+  } else if (pcsDelta > 0 || kgDelta > 0) {
+    await connection.query(
+      `INSERT INTO inventory_items
+       (item_code, user, code_user, finish, description, stock_quantity, total_kg, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        itemCode,
+        cleanSupplier,
+        codeUser,
+        finish || null,
+        description || null,
+        pcsDelta,
+        kgDelta,
+        userId || null,
+      ]
+    );
+  }
+};
+
 const PurchaseInvoice = {
   createWithStockUpdate: async (invoiceData, lineItems, userCode, invoiceTotal) => {
     await ensurePurchaseInvoicePcsColumns();
@@ -372,9 +604,22 @@ const PurchaseInvoice = {
 
   updateWithItems: async (invoiceId, invoiceData, lineItems = [], deletedItemIds = []) => {
     await ensurePurchaseInvoicePcsColumns();
+    await StockHistory.ensurePartyColumn();
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
+
+      // Fetch old invoice state FOR UPDATE before applying updates
+      const [existingInvMeta] = await connection.query(
+        'SELECT id, invoice_number, issue_date, code_user, user, is_pcs FROM purchase_invoices WHERE id = ? LIMIT 1 FOR UPDATE',
+        [invoiceId]
+      );
+      if (existingInvMeta.length === 0) {
+        await connection.rollback();
+        return null;
+      }
+      const oldInvoice = existingInvMeta[0];
+      const oldIsPcsInvoice = Boolean(oldInvoice.is_pcs);
 
       // Step 1: Update the main invoice details (sanitize fields)
       const allowedInvoiceFields = ['invoice_number', 'issue_date', 'due_date', 'image_url', 'code_user', 'user', 'is_pcs', 'is_wa'];
@@ -395,13 +640,9 @@ const PurchaseInvoice = {
         sanitizedInvoice.is_wa = (waFlag === true || waFlag === 1 || waFlag === '1' || waFlag === 'true') ? 1 : 0;
       }
 
-      const [existingInvMeta] = await connection.query(
-        'SELECT is_pcs FROM purchase_invoices WHERE id = ? LIMIT 1',
-        [invoiceId]
-      );
       const isPcsInvoice = sanitizedInvoice.is_pcs !== undefined
         ? Boolean(sanitizedInvoice.is_pcs)
-        : Boolean(existingInvMeta[0]?.is_pcs);
+        : oldIsPcsInvoice;
 
       if (sanitizedInvoice.due_date !== undefined && (!sanitizedInvoice.due_date || (typeof sanitizedInvoice.due_date === 'string' && sanitizedInvoice.due_date.trim() === ''))) {
         sanitizedInvoice.due_date = sanitizedInvoice.issue_date || new Date().toISOString().split('T')[0];
@@ -411,9 +652,9 @@ const PurchaseInvoice = {
         await connection.query('UPDATE purchase_invoices SET ? WHERE id = ?', [sanitizedInvoice, invoiceId]);
       }
 
-      // Step 2: Fetch existing items in database for this invoice
+      // Step 2: Fetch existing items in database for this invoice FOR UPDATE (with full stock columns)
       const [existingRows] = await connection.query(
-        'SELECT id FROM purchase_invoice_items WHERE invoice_id = ?',
+        'SELECT id, item_code, code, description, total_psc, net_kg, total_kg, stock_kg FROM purchase_invoice_items WHERE invoice_id = ? FOR UPDATE',
         [invoiceId]
       );
       const existingIdSet = new Set(existingRows.map(r => r.id));
@@ -451,6 +692,8 @@ const PurchaseInvoice = {
         'no_of_peti', 'peti_wt', 'peti_balance', 'ret_peti_no', 'peti_Type',
         'net_kg', 'amount', 'notes', 'pcs_note', 'pati_status', 'pic_or_kg', 'total_psc'
       ];
+
+      const savedItemSnapshots = [];
 
       // Step 4: Loop through lineItems - UPDATE existing, INSERT new
       for (const item of lineItems) {
@@ -507,6 +750,124 @@ const PurchaseInvoice = {
             'INSERT INTO purchase_invoice_items SET ?',
             [itemData]
           );
+        }
+
+        savedItemSnapshots.push({ ...itemData, finish: item.finish || '' });
+      }
+
+      // Step 4.5: Sync master stock, stock_history, container inventories, and supplier inventory_items by delta
+      const oldAgg = aggregatePurchaseStock(existingRows, oldIsPcsInvoice);
+      const newAgg = aggregatePurchaseStock(savedItemSnapshots, isPcsInvoice);
+
+      const newInvNum = sanitizedInvoice.invoice_number !== undefined
+        ? String(sanitizedInvoice.invoice_number || '').trim()
+        : String(oldInvoice.invoice_number || '').trim();
+      const oldInvNum = String(oldInvoice.invoice_number || '').trim();
+      const finalIssueDate = sanitizedInvoice.issue_date || oldInvoice.issue_date || new Date();
+      const oldSupplierCodeVal = String(oldInvoice.code_user || oldInvoice.user || '').trim();
+      const newSupplierCodeVal = String(
+        sanitizedInvoice.code_user || oldInvoice.code_user || sanitizedInvoice.user || oldInvoice.user || ''
+      ).trim();
+
+      const purchasePartyName = await StockHistory.resolvePartyName(connection, {
+        invoiceType: 'PURCHASE',
+        partyIdentifier: sanitizedInvoice.user || sanitizedInvoice.code_user || oldInvoice.user || oldInvoice.code_user
+      });
+
+      const allStockCodes = new Set([...oldAgg.byCode.keys(), ...newAgg.byCode.keys()]);
+
+      // Keep existing stock_history invoice_number / movement_date / party_name synced when non-empty invoice number changes
+      const metaChanged =
+        oldInvNum &&
+        ((newInvNum && newInvNum !== oldInvNum) ||
+          toDateOnlyStr(finalIssueDate) !== toDateOnlyStr(oldInvoice.issue_date) ||
+          (newSupplierCodeVal && newSupplierCodeVal !== oldSupplierCodeVal));
+      if (metaChanged && allStockCodes.size > 0) {
+        try {
+          const setPartySql = StockHistory.hasPartyColumn() ? ', party_name = ?' : '';
+          await connection.query(
+            `UPDATE stock_history
+             SET invoice_number = ?, movement_date = ?${setPartySql}
+             WHERE invoice_type = 'PURCHASE'
+               AND invoice_number = ?
+               AND item_code IN (?)`,
+            [
+              newInvNum || oldInvNum,
+              finalIssueDate,
+              ...(StockHistory.hasPartyColumn() ? [purchasePartyName] : []),
+              oldInvNum,
+              Array.from(allStockCodes),
+            ]
+          );
+        } catch (syncErr) {
+          console.warn('Purchase stock_history metadata sync skipped:', syncErr.message);
+        }
+      }
+
+      for (const itemCode of allStockCodes) {
+        const oldStock = oldAgg.byCode.get(itemCode) || { pcs: 0, kg: 0, boxQty: 0, wtQty: 0 };
+        const newStock = newAgg.byCode.get(itemCode) || { pcs: 0, kg: 0, boxQty: 0, wtQty: 0 };
+
+        await applyPurchaseStockAdjustments(connection, {
+          itemCode,
+          deltaPcs: newStock.pcs - oldStock.pcs,
+          deltaKg: newStock.kg - oldStock.kg,
+          deltaBoxQty: newStock.boxQty - oldStock.boxQty,
+          deltaWtQty: newStock.wtQty - oldStock.wtQty,
+          invoiceNumber: newInvNum || null,
+          partyName: purchasePartyName,
+          movementDate: finalIssueDate,
+          note: oldAgg.byCode.has(itemCode)
+            ? 'Purchase invoice update stock adjustment'
+            : 'Added item on purchase invoice edit',
+          userId: invoiceData.updated_by || null,
+        });
+      }
+
+      const supplierSame = oldSupplierCodeVal === newSupplierCodeVal;
+      if (supplierSame) {
+        if (newSupplierCodeVal) {
+          const allInvKeys = new Set([...oldAgg.byInvTarget.keys(), ...newAgg.byInvTarget.keys()]);
+          for (const key of allInvKeys) {
+            const oldEntry = oldAgg.byInvTarget.get(key) || { pcs: 0, kg: 0 };
+            const newEntry = newAgg.byInvTarget.get(key) || { pcs: 0, kg: 0 };
+            const meta = newAgg.byInvTarget.get(key) || oldAgg.byInvTarget.get(key);
+            await syncSupplierInventoryDelta(connection, {
+              supplierCode: newSupplierCodeVal,
+              itemCode: meta.itemCode,
+              rawItemCode: meta.rawItemCode,
+              finish: meta.finish,
+              description: meta.description,
+              deltaPcs: newEntry.pcs - oldEntry.pcs,
+              deltaKg: newEntry.kg - oldEntry.kg,
+              userId: invoiceData.updated_by || null,
+            });
+          }
+        }
+      } else {
+        for (const oldEntry of oldAgg.byInvTarget.values()) {
+          await syncSupplierInventoryDelta(connection, {
+            supplierCode: oldSupplierCodeVal,
+            itemCode: oldEntry.itemCode,
+            rawItemCode: oldEntry.rawItemCode,
+            finish: oldEntry.finish,
+            description: oldEntry.description,
+            deltaPcs: -oldEntry.pcs,
+            deltaKg: -oldEntry.kg,
+            userId: invoiceData.updated_by || null,
+          });
+        }
+        for (const newEntry of newAgg.byInvTarget.values()) {
+          await syncSupplierInventoryDelta(connection, {
+            supplierCode: newSupplierCodeVal,
+            itemCode: newEntry.itemCode,
+            rawItemCode: newEntry.rawItemCode,
+            finish: newEntry.finish,
+            description: newEntry.description,
+            deltaPcs: newEntry.pcs,
+            deltaKg: newEntry.kg,
+            userId: invoiceData.updated_by || null,
+          });
         }
       }
 
