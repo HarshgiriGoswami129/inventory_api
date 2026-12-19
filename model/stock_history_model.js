@@ -12,7 +12,9 @@ const ensurePartyColumn = async () => {
           hasPartyCol = true;
           return true;
         }
-        await db.query('ALTER TABLE stock_history ADD COLUMN party_name VARCHAR(255) DEFAULT NULL AFTER invoice_number');
+        await db.query(
+          'ALTER TABLE stock_history ADD COLUMN party_name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL AFTER invoice_number'
+        );
         hasPartyCol = true;
         return true;
       } catch (err) {
@@ -42,7 +44,9 @@ const resolvePartyName = async (conn, { invoiceType, partyIdentifier }) => {
     const [rows] = await runner.query(
       `SELECT contact_name, code
        FROM contacts
-       WHERE code = ? OR contact_name = ? OR CAST(id AS CHAR) = ?
+       WHERE code COLLATE utf8mb4_general_ci = CONVERT(? USING utf8mb4) COLLATE utf8mb4_general_ci
+          OR contact_name COLLATE utf8mb4_general_ci = CONVERT(? USING utf8mb4) COLLATE utf8mb4_general_ci
+          OR CAST(id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci = CONVERT(? USING utf8mb4) COLLATE utf8mb4_general_ci
        ORDER BY (type = ?) DESC, id DESC
        LIMIT 1`,
       [cleanId, cleanId, cleanId, preferredType]
@@ -59,38 +63,44 @@ const resolvePartyName = async (conn, { invoiceType, partyIdentifier }) => {
 };
 
 const getPartyNameSelectExpr = () => {
+  const C = 'COLLATE utf8mb4_general_ci';
   const lookupExpr = `
     CASE
       WHEN sh.invoice_type = 'SALES' AND NULLIF(TRIM(sh.invoice_number), '') IS NOT NULL THEN (
         SELECT COALESCE(
           NULLIF(TRIM((
-            SELECT c.contact_name
+            SELECT c.contact_name ${C}
             FROM contacts c
-            WHERE c.code = i.customer_id OR c.contact_name = i.customer_id OR CAST(c.id AS CHAR) = i.customer_id
+            WHERE c.code ${C} = i.customer_id ${C}
+               OR c.contact_name ${C} = i.customer_id ${C}
+               OR CAST(c.id AS CHAR CHARACTER SET utf8mb4) ${C} = i.customer_id ${C}
             ORDER BY (c.type = 'Customer') DESC, c.id DESC
             LIMIT 1
-          )), ''),
-          NULLIF(TRIM(i.customer_id), '')
+          ) ${C}), ''),
+          NULLIF(TRIM(i.customer_id ${C}), '')
         )
         FROM invoices i
-        WHERE i.invoice_number = sh.invoice_number
+        WHERE i.invoice_number ${C} = sh.invoice_number ${C}
         ORDER BY i.id DESC
         LIMIT 1
       )
       WHEN sh.invoice_type = 'PURCHASE' AND NULLIF(TRIM(sh.invoice_number), '') IS NOT NULL THEN (
         SELECT COALESCE(
           NULLIF(TRIM((
-            SELECT c.contact_name
+            SELECT c.contact_name ${C}
             FROM contacts c
-            WHERE c.code = pi.user OR c.contact_name = pi.user OR c.code = pi.code_user OR c.contact_name = pi.code_user
+            WHERE c.code ${C} = pi.user ${C}
+               OR c.contact_name ${C} = pi.user ${C}
+               OR c.code ${C} = pi.code_user ${C}
+               OR c.contact_name ${C} = pi.code_user ${C}
             ORDER BY (c.type = 'Supplier') DESC, c.id DESC
             LIMIT 1
-          )), ''),
-          NULLIF(TRIM(pi.user), ''),
-          NULLIF(TRIM(pi.code_user), '')
+          ) ${C}), ''),
+          NULLIF(TRIM(pi.user ${C}), ''),
+          NULLIF(TRIM(pi.code_user ${C}), '')
         )
         FROM purchase_invoices pi
-        WHERE pi.invoice_number = sh.invoice_number
+        WHERE pi.invoice_number ${C} = sh.invoice_number ${C}
         ORDER BY pi.id DESC
         LIMIT 1
       )
@@ -98,8 +108,8 @@ const getPartyNameSelectExpr = () => {
     END
   `;
   return hasPartyCol
-    ? `COALESCE(NULLIF(TRIM(sh.party_name), ''), ${lookupExpr}) AS party_name`
-    : `${lookupExpr} AS party_name`;
+    ? `COALESCE(NULLIF(TRIM(sh.party_name ${C}), ''), ${lookupExpr}) AS party_name`
+    : `(${lookupExpr}) AS party_name`;
 };
 
 const StockHistory = {
