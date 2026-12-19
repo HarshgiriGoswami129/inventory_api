@@ -20,6 +20,30 @@ const ensurePurchaseInvoicePcsColumns = async () => {
           }
         }
       }
+
+      // Ensure 3-decimal PI item columns are not truncated to DECIMAL(10,2)
+      const precisionCols = ['stock_kg', 'kg_dzn', 'actual_dzn_wt', 'peti_wt'];
+      for (const col of precisionCols) {
+        try {
+          const [colRows] = await db.query(
+            `SELECT NUMERIC_SCALE
+             FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE()
+               AND TABLE_NAME = 'purchase_invoice_items'
+               AND COLUMN_NAME = ?
+             LIMIT 1`,
+            [col]
+          );
+          const scale = Number(colRows?.[0]?.NUMERIC_SCALE ?? 0);
+          if (colRows && colRows.length > 0 && scale < 6) {
+            await db.query(
+              `ALTER TABLE purchase_invoice_items MODIFY COLUMN ${col} DECIMAL(15,6) DEFAULT 0.000000`
+            );
+          }
+        } catch (err) {
+          console.warn(`PI precision upgrade warning for ${col}:`, err.message);
+        }
+      }
     })();
   }
   return piPcsColumnsPromise;
