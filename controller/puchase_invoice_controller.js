@@ -43,6 +43,13 @@ const processInvoiceItems = (items = [], isPcsMode = false) => {
       pati_status = 1;
     }
 
+    const lineAmount = toNum(item.amount);
+    const gstCalc = PurchaseInvoice.computeLineItemGstAndTotal({
+      amount: lineAmount,
+      gst_option: item.gst_option ?? item.gstOption,
+      gst_amount: item.gst_amount ?? item.gstAmount,
+    });
+
     if (isPcsMode) {
       const totalPcs = toNum(item.total_psc || item.total_per_6a);
       return {
@@ -60,7 +67,10 @@ const processInvoiceItems = (items = [], isPcsMode = false) => {
         peti_balance: peti_balance,
         ret_peti_no: ret_peti_no,
         net_kg: 0,
-        amount: toNum(item.amount),
+        amount: lineAmount,
+        gst_option: gstCalc.gst_option,
+        gst_amount: gstCalc.gst_amount,
+        total_amount: gstCalc.total_amount,
         total_psc: totalPcs,
         pati_status: pati_status,
         notes: item.notes || null,
@@ -85,7 +95,10 @@ const processInvoiceItems = (items = [], isPcsMode = false) => {
       peti_balance: peti_balance,
       ret_peti_no: ret_peti_no,
       net_kg: toNum(item.net_kg),
-      amount: toNum(item.amount),
+      amount: lineAmount,
+      gst_option: gstCalc.gst_option,
+      gst_amount: gstCalc.gst_amount,
+      total_amount: gstCalc.total_amount,
       total_psc: toNum(item.total_psc),
       pati_status: pati_status,
       notes: item.notes || null,

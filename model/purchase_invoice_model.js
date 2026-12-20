@@ -10,6 +10,9 @@ const ensurePurchaseInvoicePcsColumns = async () => {
         'ALTER TABLE purchase_invoices ADD COLUMN is_pcs TINYINT(1) NOT NULL DEFAULT 0',
         'ALTER TABLE purchase_invoices ADD COLUMN is_wa TINYINT(1) NOT NULL DEFAULT 0',
         'ALTER TABLE purchase_invoice_items ADD COLUMN pcs_note VARCHAR(255) NULL',
+        'ALTER TABLE purchase_invoice_items ADD COLUMN gst_option VARCHAR(20) NULL DEFAULT NULL',
+        'ALTER TABLE purchase_invoice_items ADD COLUMN gst_amount DECIMAL(15,2) NULL DEFAULT 0.00',
+        'ALTER TABLE purchase_invoice_items ADD COLUMN total_amount DECIMAL(15,2) NULL DEFAULT NULL',
       ];
       for (const sql of statements) {
         try {
@@ -44,9 +47,58 @@ const ensurePurchaseInvoicePcsColumns = async () => {
           console.warn(`PI precision upgrade warning for ${col}:`, err.message);
         }
       }
+
+      // Ensure labour supports at least 2 decimal places in DB
+      try {
+        const [labourRows] = await db.query(
+          `SELECT NUMERIC_SCALE
+           FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA = DATABASE()
+             AND TABLE_NAME = 'purchase_invoice_items'
+             AND COLUMN_NAME = 'labour'
+           LIMIT 1`
+        );
+        const labourScale = Number(labourRows?.[0]?.NUMERIC_SCALE ?? 0);
+        if (labourRows && labourRows.length > 0 && labourScale < 2) {
+          await db.query(
+            'ALTER TABLE purchase_invoice_items MODIFY COLUMN labour DECIMAL(10,2) DEFAULT 0.00'
+          );
+        }
+      } catch (err) {
+        console.warn('PI labour precision check warning:', err.message);
+      }
     })();
   }
   return piPcsColumnsPromise;
+};
+
+const VALID_GST_OPTIONS = new Set(['5%', '9%', '18%', '28%', 'Other']);
+
+const computeLineItemGstAndTotal = ({ amount, gst_option, gst_amount }) => {
+  const baseAmount = Number.isFinite(parseFloat(amount)) ? parseFloat(amount) : 0;
+  const rawOpt = gst_option !== undefined && gst_option !== null ? String(gst_option).trim() : '';
+  const matchedOpt = VALID_GST_OPTIONS.has(rawOpt)
+    ? rawOpt
+    : (rawOpt.toLowerCase() === 'other' ? 'Other' : '');
+
+  let resolvedGstAmount = 0;
+  let storedOption = null;
+
+  if (matchedOpt === 'Other') {
+    storedOption = 'Other';
+    const customGst = parseFloat(gst_amount);
+    resolvedGstAmount = Number.isFinite(customGst) ? parseFloat(customGst.toFixed(2)) : 0;
+  } else if (matchedOpt.endsWith('%')) {
+    storedOption = matchedOpt;
+    const pct = parseFloat(matchedOpt) || 0;
+    resolvedGstAmount = parseFloat(((baseAmount * pct) / 100).toFixed(2));
+  }
+
+  return {
+    gst_option: storedOption,
+    gst_amount: resolvedGstAmount,
+    total_amount: Math.round(baseAmount + resolvedGstAmount),
+  };
 };
 
 const cleanDelta = (val) => (Math.abs(val) < 1e-6 ? 0 : val);
@@ -282,6 +334,7 @@ const syncSupplierInventoryDelta = async (
 };
 
 const PurchaseInvoice = {
+  computeLineItemGstAndTotal,
   createWithStockUpdate: async (invoiceData, lineItems, userCode, invoiceTotal) => {
     await ensurePurchaseInvoicePcsColumns();
     await StockHistory.ensurePartyColumn();
@@ -384,7 +437,8 @@ const PurchaseInvoice = {
         'item_code', 'code', 'description', 'stock_kg', 'scrap', 'labour',
         'kg_dzn', 'actual_dzn_wt', 'total_per_6a', 'rate_pcr', 'total_kg',
         'no_of_peti', 'peti_wt', 'peti_balance', 'ret_peti_no', 'peti_Type',
-        'net_kg', 'amount', 'notes', 'pcs_note', 'pati_status', 'pic_or_kg', 'total_psc'
+        'net_kg', 'amount', 'gst_option', 'gst_amount', 'total_amount',
+        'notes', 'pcs_note', 'pati_status', 'pic_or_kg', 'total_psc'
       ];
 
       // Loop through each line item
@@ -423,6 +477,14 @@ const PurchaseInvoice = {
           itemData.ret_peti_no = toDec(itemData.ret_peti_no);
           itemData.net_kg = isPcsInvoice ? 0 : toDec(itemData.net_kg);
           itemData.amount = toDec(itemData.amount);
+          const gstCalcCreate = computeLineItemGstAndTotal({
+            amount: itemData.amount,
+            gst_option: item.gst_option ?? item.gstOption,
+            gst_amount: item.gst_amount ?? item.gstAmount,
+          });
+          itemData.gst_option = gstCalcCreate.gst_option;
+          itemData.gst_amount = gstCalcCreate.gst_amount;
+          itemData.total_amount = gstCalcCreate.total_amount;
           itemData.total_psc = toDec(itemData.total_psc);
           if (itemData.pic_or_kg !== undefined) {
             itemData.pic_or_kg = Number(itemData.pic_or_kg) || 0;
@@ -543,9 +605,9 @@ const PurchaseInvoice = {
         }
       }
 
-      // Calculate and set total_amount and balance_due on the invoice
+      // Calculate and set total_amount and balance_due on the invoice (using Total = Amount + GST)
       const [totalRows] = await connection.query(
-        'SELECT COALESCE(SUM(amount), 0) as total FROM purchase_invoice_items WHERE invoice_id = ?',
+        'SELECT COALESCE(SUM(COALESCE(total_amount, amount)), 0) as total FROM purchase_invoice_items WHERE invoice_id = ?',
         [newInvoiceId]
       );
       const calculatedTotal = parseFloat(totalRows[0].total) || 0;
@@ -690,7 +752,8 @@ const PurchaseInvoice = {
         'item_code', 'code', 'description', 'stock_kg', 'scrap', 'labour',
         'kg_dzn', 'actual_dzn_wt', 'total_per_6a', 'rate_pcr', 'total_kg',
         'no_of_peti', 'peti_wt', 'peti_balance', 'ret_peti_no', 'peti_Type',
-        'net_kg', 'amount', 'notes', 'pcs_note', 'pati_status', 'pic_or_kg', 'total_psc'
+        'net_kg', 'amount', 'gst_option', 'gst_amount', 'total_amount',
+        'notes', 'pcs_note', 'pati_status', 'pic_or_kg', 'total_psc'
       ];
 
       const savedItemSnapshots = [];
@@ -733,6 +796,14 @@ const PurchaseInvoice = {
         itemData.ret_peti_no = toDec(itemData.ret_peti_no);
         itemData.net_kg = isPcsInvoice ? 0 : toDec(itemData.net_kg);
         itemData.amount = toDec(itemData.amount);
+        const gstCalcUpdate = computeLineItemGstAndTotal({
+          amount: itemData.amount,
+          gst_option: item.gst_option ?? item.gstOption,
+          gst_amount: item.gst_amount ?? item.gstAmount,
+        });
+        itemData.gst_option = gstCalcUpdate.gst_option;
+        itemData.gst_amount = gstCalcUpdate.gst_amount;
+        itemData.total_amount = gstCalcUpdate.total_amount;
         itemData.total_psc = toDec(itemData.total_psc);
         itemData.total_per_6a = isPcsInvoice ? itemData.total_psc : toDec(itemData.total_per_6a);
         if (itemData.pic_or_kg !== undefined) {
@@ -871,9 +942,9 @@ const PurchaseInvoice = {
         }
       }
 
-      // Step 5: Recalculate total_amount and balance_due on purchase_invoices
+      // Step 5: Recalculate total_amount and balance_due on purchase_invoices (using Total = Amount + GST)
       const [totalRows] = await connection.query(
-        'SELECT COALESCE(SUM(amount), 0) as total FROM purchase_invoice_items WHERE invoice_id = ?',
+        'SELECT COALESCE(SUM(COALESCE(total_amount, amount)), 0) as total FROM purchase_invoice_items WHERE invoice_id = ?',
         [invoiceId]
       );
       const newTotal = parseFloat(totalRows[0].total) || 0;
@@ -980,6 +1051,7 @@ const PurchaseInvoice = {
             pattern, // pii.notes
             pattern, // CAST pii.rate_pcr
             pattern, // CAST pii.amount
+            pattern, // CAST pii.total_amount
             pattern, // CAST pii.net_kg
             pattern, // CAST pii.total_psc
             pattern, // pii.peti_Type
@@ -1012,6 +1084,7 @@ const PurchaseInvoice = {
                 OR pii.notes LIKE ?
                 OR CAST(pii.rate_pcr AS CHAR) LIKE ?
                 OR CAST(pii.amount AS CHAR) LIKE ?
+                OR CAST(pii.total_amount AS CHAR) LIKE ?
                 OR CAST(pii.net_kg AS CHAR) LIKE ?
                 OR CAST(pii.total_psc AS CHAR) LIKE ?
                 OR pii.peti_Type LIKE ?
@@ -1094,7 +1167,7 @@ const PurchaseInvoice = {
         pi.code_user,
         pi.invoice_number,
         pi.issue_date,
-        COALESCE(SUM(pii.amount), 0.00) AS total_amount
+        COALESCE(SUM(COALESCE(pii.total_amount, pii.amount)), 0.00) AS total_amount
       FROM
         purchase_invoices AS pi
       LEFT JOIN
@@ -1338,10 +1411,10 @@ const PurchaseInvoice = {
          OR code_user LIKE CONCAT(?, '_%') 
          OR CONCAT(item_code, user) = ?
          OR code_user LIKE CONCAT(?, '%')
-      ORDER BY id DESC 
+      ORDER BY (code_user = ?) DESC, (code_user LIKE CONCAT(?, '_%')) DESC, (CONCAT(item_code, user) = ?) DESC, id DESC 
       LIMIT 1
     `;
-    const [rows] = await db.query(query, [codeUser, codeUser, codeUser, codeUser]);
+    const [rows] = await db.query(query, [codeUser, codeUser, codeUser, codeUser, codeUser, codeUser, codeUser]);
     return rows.length ? rows[0] : null;
   },
 
