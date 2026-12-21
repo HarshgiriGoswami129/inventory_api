@@ -21,15 +21,31 @@ const upload = multer({
 
 // Helper function to check for allowed file types
 function checkFileType(file, cb) {
-  // Allowed extensions - added pdf
-  const filetypes = /jpeg|jpg|png|gif|pdf/;
-  const extname = filetypes.test(path.extname(file.originalname).toLowerCase());
-  const mimetype = file.mimetype === 'application/pdf' || /^image\/(jpeg|jpg|png|gif)$/.test(file.mimetype);
+  const allowedExtensions = /^\.(jpeg|jpg|png|gif|webp|bmp|pdf|doc|docx|xls|xlsx|csv|txt|rtf)$/;
+  const ext = path.extname(file.originalname || '').toLowerCase();
+  const extname = allowedExtensions.test(ext);
+
+  const allowedMimeTypes = new Set([
+    'application/pdf',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'text/csv',
+    'application/csv',
+    'text/plain',
+    'application/rtf',
+    'text/rtf',
+    'application/octet-stream',
+  ]);
+  const mimetype =
+    /^image\/(jpeg|jpg|png|gif|webp|bmp)$/.test(file.mimetype) ||
+    allowedMimeTypes.has(file.mimetype);
 
   if (mimetype && extname) {
     return cb(null, true);
   } else {
-    cb('Error: Only Images and PDFs allowed!');
+    cb('Error: Unsupported file type! Allowed: Images, PDF, Word, Excel, CSV, TXT, RTF.');
   }
 }
 
