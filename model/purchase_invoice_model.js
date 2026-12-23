@@ -13,6 +13,7 @@ const ensurePurchaseInvoicePcsColumns = async () => {
         'ALTER TABLE purchase_invoice_items ADD COLUMN gst_option VARCHAR(20) NULL DEFAULT NULL',
         'ALTER TABLE purchase_invoice_items ADD COLUMN gst_amount DECIMAL(15,2) NULL DEFAULT 0.00',
         'ALTER TABLE purchase_invoice_items ADD COLUMN total_amount DECIMAL(15,2) NULL DEFAULT NULL',
+        'ALTER TABLE purchase_invoice_items ADD COLUMN finish VARCHAR(100) NULL DEFAULT NULL',
       ];
       for (const sql of statements) {
         try {
@@ -152,8 +153,7 @@ const aggregatePurchaseStock = (rows = [], isPcsInvoice = false) => {
     agg.boxQty += m.boxQty;
     agg.wtQty += m.wtQty;
 
-    const cleanFinish = m.finish ? String(m.finish).trim().replace(/\s+/g, '') : '';
-    const invKey = `${m.itemCode}|||${m.rawItemCode}|||${cleanFinish}`;
+    const invKey = `${m.itemCode}|||${m.rawItemCode}`;
     if (!byInvTarget.has(invKey)) {
       byInvTarget.set(invKey, {
         itemCode: m.itemCode,
@@ -294,8 +294,7 @@ const syncSupplierInventoryDelta = async (
   const cleanSupplier = String(supplierCode || '').trim();
   if (!cleanSupplier || (pcsDelta === 0 && kgDelta === 0)) return;
 
-  const cleanFinish = finish ? String(finish).trim().replace(/\s+/g, '') : '';
-  const codeUser = cleanFinish ? `${itemCode}${cleanSupplier}_${cleanFinish}` : `${itemCode}${cleanSupplier}`;
+  const codeUser = `${itemCode}${cleanSupplier}`;
   const preferredRaw = rawItemCode || codeUser;
 
   const [invRows] = await connection.query(
@@ -317,13 +316,12 @@ const syncSupplierInventoryDelta = async (
   } else if (pcsDelta > 0 || kgDelta > 0) {
     await connection.query(
       `INSERT INTO inventory_items
-       (item_code, user, code_user, finish, description, stock_quantity, total_kg, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+       (item_code, user, code_user, description, stock_quantity, total_kg, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
         itemCode,
         cleanSupplier,
         codeUser,
-        finish || null,
         description || null,
         pcsDelta,
         kgDelta,
@@ -434,7 +432,7 @@ const PurchaseInvoice = {
       };
 
       const allowedItemFields = [
-        'item_code', 'code', 'description', 'stock_kg', 'scrap', 'labour',
+        'item_code', 'code', 'finish', 'description', 'stock_kg', 'scrap', 'labour',
         'kg_dzn', 'actual_dzn_wt', 'total_per_6a', 'rate_pcr', 'total_kg',
         'no_of_peti', 'peti_wt', 'peti_balance', 'ret_peti_no', 'peti_Type',
         'net_kg', 'amount', 'gst_option', 'gst_amount', 'total_amount',
@@ -450,6 +448,7 @@ const PurchaseInvoice = {
               itemData[field] = item[field];
             }
           }
+          itemData.finish = itemData.finish ? String(itemData.finish).trim() || null : null;
 
           if (!itemData.peti_Type && (item.petiType || item.peti_type || item.pati_type || item.patiType)) {
             itemData.peti_Type = item.petiType || item.peti_type || item.pati_type || item.patiType;
@@ -563,14 +562,16 @@ const PurchaseInvoice = {
               await connection.query(updateLdQuery, [totalKg > 0 ? totalKg : totalPcs, itemCodeVal]);
             }
 
-            // 6. Supplier Inventory Items Sync (code_user merging)
+            // 6. Supplier Inventory Items Sync (direct add regardless of finish)
             if (userVal) {
-              const cleanFinish = item.finish ? String(item.finish).trim().replace(/\s+/g, '') : '';
-              const codeUser = cleanFinish ? `${itemCodeVal}${userVal}_${cleanFinish}` : `${itemCodeVal}${userVal}`;
+              const codeUser = `${itemCodeVal}${userVal}`;
 
               const [invRows] = await connection.query(
-                'SELECT id FROM inventory_items WHERE code_user = ? OR (item_code = ? AND user = ?)',
-                [codeUser, itemCodeVal, userVal]
+                `SELECT id FROM inventory_items
+                 WHERE code_user = ? OR (item_code = ? AND user = ?)
+                 ORDER BY (code_user = ?) DESC, id ASC
+                 LIMIT 1`,
+                [codeUser, itemCodeVal, userVal, codeUser]
               );
 
               if (invRows.length > 0) {
@@ -585,14 +586,13 @@ const PurchaseInvoice = {
               } else {
                 const insertInvQuery = `
                   INSERT INTO inventory_items 
-                  (item_code, user, code_user, finish, description, stock_quantity, total_kg, created_by)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                  (item_code, user, code_user, description, stock_quantity, total_kg, created_by)
+                  VALUES (?, ?, ?, ?, ?, ?, ?)
                 `;
                 await connection.query(insertInvQuery, [
                   itemCodeVal,
                   userVal,
                   codeUser,
-                  item.finish || null,
                   item.description || null,
                   totalPcs,
                   totalKg,
@@ -716,7 +716,7 @@ const PurchaseInvoice = {
 
       // Step 2: Fetch existing items in database for this invoice FOR UPDATE (with full stock columns)
       const [existingRows] = await connection.query(
-        'SELECT id, item_code, code, description, total_psc, net_kg, total_kg, stock_kg FROM purchase_invoice_items WHERE invoice_id = ? FOR UPDATE',
+        'SELECT id, item_code, code, finish, description, total_psc, net_kg, total_kg, stock_kg FROM purchase_invoice_items WHERE invoice_id = ? FOR UPDATE',
         [invoiceId]
       );
       const existingIdSet = new Set(existingRows.map(r => r.id));
@@ -749,7 +749,7 @@ const PurchaseInvoice = {
       };
 
       const allowedItemFields = [
-        'item_code', 'code', 'description', 'stock_kg', 'scrap', 'labour',
+        'item_code', 'code', 'finish', 'description', 'stock_kg', 'scrap', 'labour',
         'kg_dzn', 'actual_dzn_wt', 'total_per_6a', 'rate_pcr', 'total_kg',
         'no_of_peti', 'peti_wt', 'peti_balance', 'ret_peti_no', 'peti_Type',
         'net_kg', 'amount', 'gst_option', 'gst_amount', 'total_amount',
@@ -768,6 +768,7 @@ const PurchaseInvoice = {
             itemData[field] = item[field];
           }
         }
+        itemData.finish = itemData.finish ? String(itemData.finish).trim() || null : null;
 
         // Support petiType vs peti_Type
         if (!itemData.peti_Type && (item.petiType || item.peti_type || item.pati_type || item.patiType)) {
@@ -823,7 +824,7 @@ const PurchaseInvoice = {
           );
         }
 
-        savedItemSnapshots.push({ ...itemData, finish: item.finish || '' });
+        savedItemSnapshots.push({ ...itemData, finish: itemData.finish || '' });
       }
 
       // Step 4.5: Sync master stock, stock_history, container inventories, and supplier inventory_items by delta
@@ -1046,6 +1047,7 @@ const PurchaseInvoice = {
             pattern, // CAST pi.total_amount
             pattern, // CAST pi.balance_due
             pattern, // pii.item_code
+            pattern, // pii.finish
             pattern, // pii.description
             pattern, // pii.code
             pattern, // pii.notes
@@ -1079,6 +1081,7 @@ const PurchaseInvoice = {
               WHERE pii.invoice_id = pi.id
               AND (
                 pii.item_code LIKE ?
+                OR pii.finish LIKE ?
                 OR pii.description LIKE ?
                 OR pii.code LIKE ?
                 OR pii.notes LIKE ?
@@ -1221,7 +1224,7 @@ const PurchaseInvoice = {
 
       // 2. Get all line items for this invoice
       const [items] = await connection.query(
-        `SELECT id, item_code, code, total_psc, net_kg, total_kg, stock_kg
+        `SELECT id, item_code, code, finish, total_psc, net_kg, total_kg, stock_kg
          FROM purchase_invoice_items WHERE invoice_id = ? FOR UPDATE`,
         [id]
       );
@@ -1308,7 +1311,7 @@ const PurchaseInvoice = {
           }
         }
 
-        // 3.6 Reverse Supplier Inventory Items (inventory_items)
+        // 3.6 Reverse Supplier Inventory Items (inventory_items - direct without finish split)
         const userVal = invoice.code_user || invoice.user;
         if (userVal) {
           try {
@@ -1317,7 +1320,7 @@ const PurchaseInvoice = {
                SET stock_quantity = stock_quantity - ?,
                    total_kg = total_kg - ?
                WHERE (code_user = ? OR (item_code = ? AND user = ?))`,
-              [totalPcs, totalKg, userVal, itemCode, userVal]
+              [totalPcs, totalKg, `${itemCode}${userVal}`, itemCode, userVal]
             );
           } catch (invErr) {
             console.log('Supplier inventory items reversal skipped:', invErr.message);
@@ -1405,17 +1408,38 @@ const PurchaseInvoice = {
 
   getDetailsByCodeUser: async (codeUser) => {
     const query = `
-      SELECT scrap, labour, kg_dzn, total_kg, description, rate_pcs, box_name, shrink_name, ld_name, pic_or_kg 
+      SELECT item_code, scrap, labour, kg_dzn, total_kg, description, finish, rate_pcs, box_name, shrink_name, ld_name, pic_or_kg 
       FROM inventory_items 
       WHERE code_user = ? 
          OR code_user LIKE CONCAT(?, '_%') 
          OR CONCAT(item_code, user) = ?
+         OR item_code = ?
          OR code_user LIKE CONCAT(?, '%')
-      ORDER BY (code_user = ?) DESC, (code_user LIKE CONCAT(?, '_%')) DESC, (CONCAT(item_code, user) = ?) DESC, id DESC 
+      ORDER BY (code_user = ?) DESC, (code_user LIKE CONCAT(?, '_%')) DESC, (CONCAT(item_code, user) = ?) DESC, (item_code = ?) DESC, id DESC 
       LIMIT 1
     `;
-    const [rows] = await db.query(query, [codeUser, codeUser, codeUser, codeUser, codeUser, codeUser, codeUser]);
-    return rows.length ? rows[0] : null;
+    const [rows] = await db.query(query, [codeUser, codeUser, codeUser, codeUser, codeUser, codeUser, codeUser, codeUser, codeUser]);
+    if (!rows.length) return null;
+
+    const details = rows[0];
+    let availableFinishes = [];
+    if (details.item_code) {
+      const [finishRows] = await db.query(
+        `SELECT DISTINCT TRIM(finish) AS finish
+         FROM inventory_items
+         WHERE item_code = ?
+           AND finish IS NOT NULL
+           AND TRIM(finish) != ''
+         ORDER BY finish ASC`,
+        [details.item_code]
+      );
+      availableFinishes = finishRows.map((r) => r.finish).filter(Boolean);
+    }
+
+    return {
+      ...details,
+      available_finishes: availableFinishes,
+    };
   },
 
   findImagesByInvoiceId: async (invoiceId) => {

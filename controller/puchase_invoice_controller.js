@@ -44,6 +44,10 @@ const processInvoiceItems = (items = [], isPcsMode = false) => {
     }
 
     const lineAmount = toNum(item.amount);
+    const finishVal =
+      item.finish !== undefined && item.finish !== null && String(item.finish).trim() !== ''
+        ? String(item.finish).trim()
+        : null;
     const gstCalc = PurchaseInvoice.computeLineItemGstAndTotal({
       amount: lineAmount,
       gst_option: item.gst_option ?? item.gstOption,
@@ -76,7 +80,8 @@ const processInvoiceItems = (items = [], isPcsMode = false) => {
         notes: item.notes || null,
         pcs_note: pcsNoteVal,
         peti_Type: isNetPeti ? 'NET' : resolvedPetiType,
-        code: item.code || null
+        code: item.code || null,
+        finish: finishVal
       };
     }
 
@@ -104,7 +109,8 @@ const processInvoiceItems = (items = [], isPcsMode = false) => {
       notes: item.notes || null,
       pcs_note: pcsNoteVal,
       peti_Type: isNetPeti ? 'NET' : resolvedPetiType,
-      code: item.code || null
+      code: item.code || null,
+      finish: finishVal
     };
   });
 };
