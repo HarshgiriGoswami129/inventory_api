@@ -1406,24 +1406,49 @@ const PurchaseInvoice = {
     return result.affectedRows;
   },
 
-  getDetailsByCodeUser: async (codeUser) => {
-    const query = `
-      SELECT item_code, scrap, labour, kg_dzn, total_kg, description, finish, rate_pcs, box_name, shrink_name, ld_name, pic_or_kg 
-      FROM inventory_items 
-      WHERE code_user = ? 
-         OR code_user LIKE CONCAT(?, '_%') 
+  getDetailsByCodeUser: async (input) => {
+    const opts = typeof input === 'string' ? { code_user: input } : (input || {});
+    const codeUser = String(opts.code_user || opts.item_code || '').trim();
+    const itemCodeHint = opts.item_code ? String(opts.item_code).trim() : '';
+    const supplierHint = opts.supplier_code ? String(opts.supplier_code).trim() : '';
+    const normalizedFinish = opts.finish !== undefined && opts.finish !== null ? String(opts.finish).trim() : '';
+    const cleanFinish = normalizedFinish ? normalizedFinish.replace(/\s+/g, '') : '';
+
+    if (!codeUser && !itemCodeHint) return null;
+
+    const lookupCode = codeUser || itemCodeHint;
+    const seedQuery = `
+      SELECT item_code, user
+      FROM inventory_items
+      WHERE code_user = ?
+         OR code_user LIKE CONCAT(?, '_%')
          OR CONCAT(item_code, user) = ?
          OR item_code = ?
          OR code_user LIKE CONCAT(?, '%')
-      ORDER BY (code_user = ?) DESC, (code_user LIKE CONCAT(?, '_%')) DESC, (CONCAT(item_code, user) = ?) DESC, (item_code = ?) DESC, id DESC 
+      ORDER BY (code_user = ?) DESC, (code_user LIKE CONCAT(?, '_%')) DESC, (CONCAT(item_code, user) = ?) DESC, (item_code = ?) DESC, id DESC
       LIMIT 1
     `;
-    const [rows] = await db.query(query, [codeUser, codeUser, codeUser, codeUser, codeUser, codeUser, codeUser, codeUser, codeUser]);
-    if (!rows.length) return null;
+    const [seedRows] = await db.query(seedQuery, [
+      lookupCode, lookupCode, lookupCode, lookupCode, lookupCode,
+      lookupCode, lookupCode, lookupCode, lookupCode
+    ]);
 
-    const details = rows[0];
+    const resolvedItemCode = itemCodeHint || String(seedRows[0]?.item_code || '').trim();
+    let resolvedSupplier = supplierHint;
+    if (!resolvedSupplier && resolvedItemCode && lookupCode.toUpperCase().startsWith(resolvedItemCode.toUpperCase())) {
+      const remainder = lookupCode.slice(resolvedItemCode.length);
+      resolvedSupplier = remainder.split('_')[0].trim();
+    }
+    if (!resolvedSupplier && seedRows[0]?.user) {
+      resolvedSupplier = String(seedRows[0].user).trim();
+    }
+
+    if (!resolvedItemCode && !seedRows.length) {
+      return null;
+    }
+
     let availableFinishes = [];
-    if (details.item_code) {
+    if (resolvedItemCode) {
       const [finishRows] = await db.query(
         `SELECT DISTINCT TRIM(finish) AS finish
          FROM inventory_items
@@ -1431,13 +1456,98 @@ const PurchaseInvoice = {
            AND finish IS NOT NULL
            AND TRIM(finish) != ''
          ORDER BY finish ASC`,
-        [details.item_code]
+        [resolvedItemCode]
       );
       availableFinishes = finishRows.map((r) => r.finish).filter(Boolean);
     }
 
+    let rows = [];
+    if (resolvedItemCode) {
+      if (normalizedFinish) {
+        const targetCodeUser = `${resolvedItemCode}${resolvedSupplier || ''}_${cleanFinish}`;
+        const finishQuery = `
+          SELECT item_code, scrap, labour, kg_dzn, total_kg, description, finish, rate_pcs, box_name, shrink_name, ld_name, pic_or_kg
+          FROM inventory_items
+          WHERE item_code = ?
+             OR code_user = ?
+             OR code_user LIKE CONCAT(?, '_%')
+          ORDER BY
+            (code_user = ?) DESC,
+            (item_code = ? AND user = ? AND LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?)) DESC,
+            (item_code = ? AND LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?)) DESC,
+            (item_code = ? AND user = ? AND COALESCE(TRIM(finish), '') = '') DESC,
+            (item_code = ? AND COALESCE(TRIM(finish), '') = '') DESC,
+            (code_user = ?) DESC,
+            id DESC
+          LIMIT 1
+        `;
+        [rows] = await db.query(finishQuery, [
+          resolvedItemCode,
+          lookupCode,
+          lookupCode,
+          targetCodeUser,
+          resolvedItemCode,
+          resolvedSupplier,
+          normalizedFinish,
+          resolvedItemCode,
+          normalizedFinish,
+          resolvedItemCode,
+          resolvedSupplier,
+          resolvedItemCode,
+          lookupCode,
+        ]);
+      } else {
+        const defaultCodeUser = `${resolvedItemCode}${resolvedSupplier || ''}`;
+        const defaultQuery = `
+          SELECT item_code, scrap, labour, kg_dzn, total_kg, description, finish, rate_pcs, box_name, shrink_name, ld_name, pic_or_kg
+          FROM inventory_items
+          WHERE item_code = ?
+             OR code_user = ?
+             OR code_user LIKE CONCAT(?, '_%')
+          ORDER BY
+            (code_user = ?) DESC,
+            (item_code = ? AND user = ? AND COALESCE(TRIM(finish), '') = '') DESC,
+            (item_code = ? AND COALESCE(TRIM(finish), '') = '') DESC,
+            (code_user = ?) DESC,
+            (item_code = ? AND user = ?) DESC,
+            id DESC
+          LIMIT 1
+        `;
+        [rows] = await db.query(defaultQuery, [
+          resolvedItemCode,
+          lookupCode,
+          lookupCode,
+          defaultCodeUser,
+          resolvedItemCode,
+          resolvedSupplier,
+          resolvedItemCode,
+          lookupCode,
+          resolvedItemCode,
+          resolvedSupplier,
+        ]);
+      }
+    } else {
+      const fallbackQuery = `
+        SELECT item_code, scrap, labour, kg_dzn, total_kg, description, finish, rate_pcs, box_name, shrink_name, ld_name, pic_or_kg
+        FROM inventory_items
+        WHERE code_user = ?
+           OR code_user LIKE CONCAT(?, '_%')
+           OR CONCAT(item_code, user) = ?
+           OR item_code = ?
+           OR code_user LIKE CONCAT(?, '%')
+        ORDER BY (code_user = ?) DESC, (code_user LIKE CONCAT(?, '_%')) DESC, (CONCAT(item_code, user) = ?) DESC, (item_code = ?) DESC, id DESC
+        LIMIT 1
+      `;
+      [rows] = await db.query(fallbackQuery, [
+        lookupCode, lookupCode, lookupCode, lookupCode, lookupCode,
+        lookupCode, lookupCode, lookupCode, lookupCode
+      ]);
+    }
+
+    if (!rows.length) return null;
+
     return {
-      ...details,
+      ...rows[0],
       available_finishes: availableFinishes,
     };
   },

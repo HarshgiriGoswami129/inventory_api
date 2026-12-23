@@ -285,11 +285,16 @@ const purchaseInvoiceController = {
 
   getInventoryDetailsByCodeUser: async (req, res) => {
     try {
-      const { code_user } = req.body;
-      if (!code_user) {
+      const { code_user, item_code, finish, supplier_code } = req.body || {};
+      if (!code_user && !item_code) {
         return res.status(400).json({ success: false, message: 'Item code is required.' });
       }
-      const details = await PurchaseInvoice.getDetailsByCodeUser(code_user);
+      const details = await PurchaseInvoice.getDetailsByCodeUser({
+        code_user: code_user || item_code,
+        item_code,
+        finish,
+        supplier_code
+      });
       if (details) {
         res.status(200).json({ success: true, data: details });
       } else {
