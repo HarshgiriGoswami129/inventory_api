@@ -167,10 +167,24 @@ const inventoryController = {
       const { item_code, user, stock_quantity, rate_adjustment, ...otherData } = req.body;
 
       // Combine item_code, user, and finish for a unique reference per finish
-      const cleanFinish = otherData.finish ? String(otherData.finish).trim().replace(/\s+/g, '') : '';
+      const normalizedFinish = otherData.finish ? String(otherData.finish).trim() : '';
+      otherData.finish = normalizedFinish || null;
+      const cleanFinish = normalizedFinish ? normalizedFinish.replace(/\s+/g, '') : '';
       const code_user = cleanFinish
         ? `${item_code}${user || ''}_${cleanFinish}`
         : item_code + (user || '');
+
+      const [existingDupRows] = await db.query(
+        'SELECT id FROM inventory_items WHERE code_user = ? LIMIT 1',
+        [code_user]
+      );
+      if (existingDupRows.length > 0) {
+        return res.status(409).json({
+          success: false,
+          message: `Item code "${item_code}" with finish "${normalizedFinish || 'Default'}" already exists for contact "${user || ''}".`,
+          error: `Duplicate entry '${code_user}' for key 'code_user'`
+        });
+      }
 
       // Store the initial base rate (never changes unless explicitly edited later)
       const hasBaseRateInput = Object.prototype.hasOwnProperty.call(req.body, 'base_rate_pcs');
@@ -272,13 +286,36 @@ const inventoryController = {
       normalizeOrderModeFields(itemData);
 
       // Keep code_user in sync with item_code, user, and finish
-      const finalItemCode = itemData.item_code || oldRecord.item_code;
-      const finalUser = itemData.user || oldRecord.user;
+      if (itemData.finish !== undefined) {
+        const trimmedFinish = itemData.finish ? String(itemData.finish).trim() : '';
+        itemData.finish = trimmedFinish || null;
+      }
+      const finalItemCode = itemData.item_code !== undefined ? itemData.item_code : oldRecord.item_code;
+      const finalUser = itemData.user !== undefined ? itemData.user : oldRecord.user;
       const finalFinish = itemData.finish !== undefined ? itemData.finish : oldRecord.finish;
       const cleanFinish = finalFinish ? String(finalFinish).trim().replace(/\s+/g, '') : '';
       itemData.code_user = cleanFinish
         ? `${finalItemCode}${finalUser || ''}_${cleanFinish}`
         : `${finalItemCode}${finalUser || ''}`;
+
+      const identityChanged =
+        (itemData.item_code !== undefined && String(itemData.item_code || '').trim() !== String(oldRecord.item_code || '').trim()) ||
+        (itemData.user !== undefined && String(itemData.user || '').trim() !== String(oldRecord.user || '').trim()) ||
+        (itemData.finish !== undefined && String(itemData.finish || '').trim().toLowerCase() !== String(oldRecord.finish || '').trim().toLowerCase());
+
+      if (identityChanged) {
+        const [dupRows] = await db.query(
+          'SELECT id FROM inventory_items WHERE code_user = ? AND id != ? LIMIT 1',
+          [itemData.code_user, id]
+        );
+        if (dupRows.length > 0) {
+          return res.status(409).json({
+            success: false,
+            message: `Item code "${finalItemCode}" with finish "${finalFinish || 'Default'}" already exists for contact "${finalUser || ''}".`,
+            error: `Duplicate entry '${itemData.code_user}' for key 'code_user'`
+          });
+        }
+      }
 
       applyRateFieldsForExistingItemUpdate(itemData, oldRecord);
 
@@ -383,13 +420,36 @@ const inventoryController = {
           }
 
           // Keep code_user in sync with item_code, user, and finish
-          const finalItemCode = fieldsToUpdate.item_code || oldRecord.item_code;
-          const finalUser = fieldsToUpdate.user || oldRecord.user;
+          if (fieldsToUpdate.finish !== undefined) {
+            const trimmedFinish = fieldsToUpdate.finish ? String(fieldsToUpdate.finish).trim() : '';
+            fieldsToUpdate.finish = trimmedFinish || null;
+          }
+          const finalItemCode = fieldsToUpdate.item_code !== undefined ? fieldsToUpdate.item_code : oldRecord.item_code;
+          const finalUser = fieldsToUpdate.user !== undefined ? fieldsToUpdate.user : oldRecord.user;
           const finalFinish = fieldsToUpdate.finish !== undefined ? fieldsToUpdate.finish : oldRecord.finish;
           const cleanFinish = finalFinish ? String(finalFinish).trim().replace(/\s+/g, '') : '';
           fieldsToUpdate.code_user = cleanFinish
             ? `${finalItemCode}${finalUser || ''}_${cleanFinish}`
             : `${finalItemCode}${finalUser || ''}`;
+
+          const identityChanged =
+            (fieldsToUpdate.item_code !== undefined && String(fieldsToUpdate.item_code || '').trim() !== String(oldRecord.item_code || '').trim()) ||
+            (fieldsToUpdate.user !== undefined && String(fieldsToUpdate.user || '').trim() !== String(oldRecord.user || '').trim()) ||
+            (fieldsToUpdate.finish !== undefined && String(fieldsToUpdate.finish || '').trim().toLowerCase() !== String(oldRecord.finish || '').trim().toLowerCase());
+
+          if (identityChanged) {
+            const [dupRows] = await db.query(
+              'SELECT id FROM inventory_items WHERE code_user = ? AND id != ? LIMIT 1',
+              [fieldsToUpdate.code_user, id]
+            );
+            if (dupRows.length > 0) {
+              failed.push({
+                id,
+                message: `Item code "${finalItemCode}" with finish "${finalFinish || 'Default'}" already exists for contact "${finalUser || ''}".`
+              });
+              continue;
+            }
+          }
 
           if (
             Object.prototype.hasOwnProperty.call(itemData, 'rate_adjustment') ||
