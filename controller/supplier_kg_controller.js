@@ -5,8 +5,20 @@ const { logUserActivity } = require('../utils/activityLogger');
 const supplierKGController = {
   createDeduction: async (req, res) => {
     try {
-      const { contact_id, supplier2_id, transfer_contact_id, date, net_kg, notes, material_type } = req.body;
+      const {
+        contact_id,
+        supplier2_id,
+        transfer_contact_id,
+        date,
+        net_kg,
+        notes,
+        material_type,
+        entry_type,
+        supplier2_entry_type,
+        transfer_entry_type,
+      } = req.body;
       const partnerId = supplier2_id ?? transfer_contact_id ?? null;
+      const partnerEntryType = supplier2_entry_type ?? transfer_entry_type ?? 'CR';
       if (!contact_id) {
         return res.status(400).json({ success: false, message: 'Supplier is required' });
       }
@@ -20,7 +32,9 @@ const supplierKGController = {
         date,
         net_kg,
         notes,
-        material_type
+        material_type,
+        entry_type: entry_type || 'CR',
+        supplier2_entry_type: partnerEntryType,
       });
 
       if (logUserActivity) {
@@ -30,8 +44,8 @@ const supplierKGController = {
             action_type: 'CREATE',
             record_id: result.id,
             description: partnerId
-              ? `Transferred ${net_kg} Net KG (Both Cr) between suppliers ${contact_id} & ${partnerId}`
-              : `Deducted ${net_kg} Net KG for supplier ${contact_id}`
+              ? `Transferred ${net_kg} Net KG between suppliers ${contact_id} (${result.entry_type}) & ${partnerId} (${result.transfer_entry_type})`
+              : `Recorded ${net_kg} Net KG (${result.entry_type}) for supplier ${contact_id}`
           });
         } catch (e) {
           console.warn('Activity log failed:', e.message);
@@ -42,7 +56,7 @@ const supplierKGController = {
         success: true,
         message: partnerId
           ? 'Supplier-to-supplier Net KG transfer recorded successfully'
-          : 'Net KG deduction recorded successfully',
+          : 'Net KG entry recorded successfully',
         data: result
       });
     } catch (error) {
@@ -97,12 +111,28 @@ const supplierKGController = {
       if (!id) {
         return res.status(400).json({ success: false, message: 'Deduction ID is required' });
       }
-      const { contact_id, supplier2_id, transfer_contact_id, date, net_kg, notes } = req.body;
+      const {
+        contact_id,
+        supplier2_id,
+        transfer_contact_id,
+        date,
+        net_kg,
+        notes,
+        entry_type,
+        supplier2_entry_type,
+        transfer_entry_type,
+      } = req.body;
       const partnerId =
         supplier2_id !== undefined
           ? supplier2_id
           : transfer_contact_id !== undefined
             ? transfer_contact_id
+            : undefined;
+      const partnerEntryType =
+        supplier2_entry_type !== undefined
+          ? supplier2_entry_type
+          : transfer_entry_type !== undefined
+            ? transfer_entry_type
             : undefined;
 
       const result = await SupplierKGDeduction.update(id, {
@@ -110,7 +140,9 @@ const supplierKGController = {
         supplier2_id: partnerId,
         date,
         net_kg,
-        notes
+        notes,
+        entry_type,
+        supplier2_entry_type: partnerEntryType,
       });
 
       if (logUserActivity) {

@@ -21,10 +21,17 @@ const ensureKgTransferColumn = async (columnName, alterSql) => {
   }
 };
 
+const normalizeEntryType = (val, fallback = 'CR') => {
+  const clean = String(val ?? '').trim().toUpperCase();
+  if (clean === 'DR' || clean === 'DEBIT') return 'DR';
+  if (clean === 'CR' || clean === 'CREDIT') return 'CR';
+  return fallback;
+};
+
 const ensureKgTransferColumns = async () => {
   if (!kgTransferColsPromise) {
     kgTransferColsPromise = (async () => {
-      const [hasLinkedCol, hasTransferCol] = await Promise.all([
+      const [hasLinkedCol, hasTransferCol, hasEntryTypeCol] = await Promise.all([
         ensureKgTransferColumn(
           'linked_deduction_id',
           'ALTER TABLE supplier_kg_deductions ADD COLUMN linked_deduction_id INT DEFAULT NULL'
@@ -33,11 +40,15 @@ const ensureKgTransferColumns = async () => {
           'transfer_contact_id',
           'ALTER TABLE supplier_kg_deductions ADD COLUMN transfer_contact_id INT DEFAULT NULL'
         ),
+        ensureKgTransferColumn(
+          'entry_type',
+          "ALTER TABLE supplier_kg_deductions ADD COLUMN entry_type VARCHAR(10) NOT NULL DEFAULT 'CR'"
+        ),
       ]);
-      if (!hasLinkedCol || !hasTransferCol) {
+      if (!hasLinkedCol || !hasTransferCol || !hasEntryTypeCol) {
         kgTransferColsPromise = null;
       }
-      return { hasLinkedCol, hasTransferCol };
+      return { hasLinkedCol, hasTransferCol, hasEntryTypeCol };
     })();
   }
   return kgTransferColsPromise;
@@ -71,7 +82,7 @@ const recalcUniqueSuppliers = async (connection, supplierIds) => {
 
 const SupplierKGDeduction = {
   create: async (data) => {
-    const { hasLinkedCol, hasTransferCol } = await ensureKgTransferColumns();
+    const { hasLinkedCol, hasTransferCol, hasEntryTypeCol } = await ensureKgTransferColumns();
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
@@ -86,6 +97,8 @@ const SupplierKGDeduction = {
       const numKg = parseFloat(net_kg) || 0;
       const txnDate = date || new Date().toISOString().split('T')[0];
       const txnNotes = notes && String(notes).trim() ? String(notes).trim() : null;
+      const entryType1 = normalizeEntryType(data.entry_type, 'CR');
+      const entryType2 = normalizeEntryType(data.supplier2_entry_type ?? data.transfer_entry_type, 'CR');
 
       if (!supplier1Id || Number.isNaN(supplier1Id)) {
         throw new Error('Supplier (contact_id) is required');
@@ -107,16 +120,28 @@ const SupplierKGDeduction = {
       if (supplier2Id && hasLinkedCol && hasTransferCol) {
         const materialType2 = await getMaterialTypeForSupplier(connection, supplier2Id, 'SC');
 
-        const [res1] = await connection.query(
-          `INSERT INTO supplier_kg_deductions (contact_id, date, net_kg, material_type, notes, transfer_contact_id)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [supplier1Id, txnDate, numKg, materialType1, txnNotes, supplier2Id]
-        );
-        const [res2] = await connection.query(
-          `INSERT INTO supplier_kg_deductions (contact_id, date, net_kg, material_type, notes, linked_deduction_id, transfer_contact_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [supplier2Id, txnDate, numKg, materialType2, txnNotes, res1.insertId, supplier1Id]
-        );
+        const [res1] = hasEntryTypeCol
+          ? await connection.query(
+              `INSERT INTO supplier_kg_deductions (contact_id, date, net_kg, material_type, notes, transfer_contact_id, entry_type)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              [supplier1Id, txnDate, numKg, materialType1, txnNotes, supplier2Id, entryType1]
+            )
+          : await connection.query(
+              `INSERT INTO supplier_kg_deductions (contact_id, date, net_kg, material_type, notes, transfer_contact_id)
+               VALUES (?, ?, ?, ?, ?, ?)`,
+              [supplier1Id, txnDate, numKg, materialType1, txnNotes, supplier2Id]
+            );
+        const [res2] = hasEntryTypeCol
+          ? await connection.query(
+              `INSERT INTO supplier_kg_deductions (contact_id, date, net_kg, material_type, notes, linked_deduction_id, transfer_contact_id, entry_type)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              [supplier2Id, txnDate, numKg, materialType2, txnNotes, res1.insertId, supplier1Id, entryType2]
+            )
+          : await connection.query(
+              `INSERT INTO supplier_kg_deductions (contact_id, date, net_kg, material_type, notes, linked_deduction_id, transfer_contact_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              [supplier2Id, txnDate, numKg, materialType2, txnNotes, res1.insertId, supplier1Id]
+            );
         await connection.query(
           'UPDATE supplier_kg_deductions SET linked_deduction_id = ? WHERE id = ?',
           [res2.insertId, res1.insertId]
@@ -131,6 +156,8 @@ const SupplierKGDeduction = {
           contact_id: supplier1Id,
           transfer_contact_id: supplier2Id,
           is_transfer: true,
+          entry_type: entryType1,
+          transfer_entry_type: entryType2,
           date: txnDate,
           net_kg: numKg,
           material_type: materialType1,
@@ -139,11 +166,17 @@ const SupplierKGDeduction = {
         };
       }
 
-      const [insertResult] = await connection.query(
-        `INSERT INTO supplier_kg_deductions (contact_id, date, net_kg, material_type, notes)
-         VALUES (?, ?, ?, ?, ?)`,
-        [supplier1Id, txnDate, numKg, materialType1, txnNotes]
-      );
+      const [insertResult] = hasEntryTypeCol
+        ? await connection.query(
+            `INSERT INTO supplier_kg_deductions (contact_id, date, net_kg, material_type, notes, entry_type)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [supplier1Id, txnDate, numKg, materialType1, txnNotes, entryType1]
+          )
+        : await connection.query(
+            `INSERT INTO supplier_kg_deductions (contact_id, date, net_kg, material_type, notes)
+             VALUES (?, ?, ?, ?, ?)`,
+            [supplier1Id, txnDate, numKg, materialType1, txnNotes]
+          );
 
       const balanceResult = await recalculateSupplierKGBalances(supplier1Id, connection);
       await connection.commit();
@@ -152,6 +185,7 @@ const SupplierKGDeduction = {
         id: insertResult.insertId,
         contact_id: supplier1Id,
         is_transfer: false,
+        entry_type: entryType1,
         date: txnDate,
         net_kg: numKg,
         material_type: materialType1,
@@ -167,7 +201,7 @@ const SupplierKGDeduction = {
   },
 
   getAll: async (options = {}) => {
-    const { hasLinkedCol, hasTransferCol } = await ensureKgTransferColumns();
+    const { hasLinkedCol, hasTransferCol, hasEntryTypeCol } = await ensureKgTransferColumns();
     const { contact_id, page = 1, limit = 100, search = '' } = options;
     const offset = (page - 1) * limit;
 
@@ -191,12 +225,18 @@ const SupplierKGDeduction = {
     }
 
     const partnerJoin = hasTransferCol ? 'LEFT JOIN contacts pc ON pc.id = d.transfer_contact_id' : '';
+    const linkedRowJoin = hasLinkedCol ? 'LEFT JOIN supplier_kg_deductions pd ON pd.id = d.linked_deduction_id' : '';
     const linkedSelect = hasLinkedCol
       ? ', (d.linked_deduction_id IS NOT NULL) AS is_transfer'
       : ', 0 AS is_transfer';
     const partnerSelect = hasTransferCol
       ? ', pc.contact_name AS transfer_supplier_name, pc.code AS transfer_supplier_code'
       : ', NULL AS transfer_supplier_name, NULL AS transfer_supplier_code';
+    const entryTypeSelect = hasEntryTypeCol
+      ? hasLinkedCol
+        ? ", COALESCE(d.entry_type, 'CR') AS entry_type, pd.entry_type AS transfer_entry_type"
+        : ", COALESCE(d.entry_type, 'CR') AS entry_type, NULL AS transfer_entry_type"
+      : ", 'CR' AS entry_type, NULL AS transfer_entry_type";
 
     const countQuery = `
       SELECT COUNT(*) as total 
@@ -215,9 +255,11 @@ const SupplierKGDeduction = {
         c.code AS supplier_code
         ${partnerSelect}
         ${linkedSelect}
+        ${entryTypeSelect}
       FROM supplier_kg_deductions d
       LEFT JOIN contacts c ON c.id = d.contact_id
       ${partnerJoin}
+      ${linkedRowJoin}
       WHERE ${whereClause}
       ORDER BY d.date DESC, d.id DESC
       LIMIT ? OFFSET ?
@@ -233,14 +275,20 @@ const SupplierKGDeduction = {
   },
 
   getById: async (id) => {
-    const { hasLinkedCol, hasTransferCol } = await ensureKgTransferColumns();
+    const { hasLinkedCol, hasTransferCol, hasEntryTypeCol } = await ensureKgTransferColumns();
     const partnerJoin = hasTransferCol ? 'LEFT JOIN contacts pc ON pc.id = d.transfer_contact_id' : '';
+    const linkedRowJoin = hasLinkedCol ? 'LEFT JOIN supplier_kg_deductions pd ON pd.id = d.linked_deduction_id' : '';
     const linkedSelect = hasLinkedCol
       ? ', (d.linked_deduction_id IS NOT NULL) AS is_transfer'
       : ', 0 AS is_transfer';
     const partnerSelect = hasTransferCol
       ? ', pc.contact_name AS transfer_supplier_name, pc.code AS transfer_supplier_code'
       : ', NULL AS transfer_supplier_name, NULL AS transfer_supplier_code';
+    const entryTypeSelect = hasEntryTypeCol
+      ? hasLinkedCol
+        ? ", COALESCE(d.entry_type, 'CR') AS entry_type, pd.entry_type AS transfer_entry_type"
+        : ", COALESCE(d.entry_type, 'CR') AS entry_type, NULL AS transfer_entry_type"
+      : ", 'CR' AS entry_type, NULL AS transfer_entry_type";
 
     const query = `
       SELECT 
@@ -249,9 +297,11 @@ const SupplierKGDeduction = {
         c.code AS supplier_code
         ${partnerSelect}
         ${linkedSelect}
+        ${entryTypeSelect}
       FROM supplier_kg_deductions d
       LEFT JOIN contacts c ON c.id = d.contact_id
       ${partnerJoin}
+      ${linkedRowJoin}
       WHERE d.id = ?
     `;
     const [rows] = await db.query(query, [id]);
@@ -259,7 +309,7 @@ const SupplierKGDeduction = {
   },
 
   update: async (id, data) => {
-    const { hasLinkedCol, hasTransferCol } = await ensureKgTransferColumns();
+    const { hasLinkedCol, hasTransferCol, hasEntryTypeCol } = await ensureKgTransferColumns();
     const connection = await db.getConnection();
     try {
       await connection.beginTransaction();
@@ -328,6 +378,20 @@ const SupplierKGDeduction = {
       }
 
       const materialType1 = await getMaterialTypeForSupplier(connection, supplier1Id, existing.material_type);
+      const entryType1 = normalizeEntryType(
+        data.entry_type !== undefined ? data.entry_type : existing.entry_type,
+        'CR'
+      );
+      const rawEntryType2 =
+        data.supplier2_entry_type !== undefined
+          ? data.supplier2_entry_type
+          : data.transfer_entry_type !== undefined
+            ? data.transfer_entry_type
+            : pairedRow?.entry_type;
+      const entryType2 = normalizeEntryType(rawEntryType2, 'CR');
+      const entryColSql = hasEntryTypeCol ? ', entry_type = ?' : '';
+      const entryVal1 = hasEntryTypeCol ? [entryType1] : [];
+      const entryVal2 = hasEntryTypeCol ? [entryType2] : [];
 
       if (supplier2Id && hasLinkedCol && hasTransferCol) {
         const materialType2 = await getMaterialTypeForSupplier(connection, supplier2Id, 'SC');
@@ -335,27 +399,33 @@ const SupplierKGDeduction = {
         if (pairedRow) {
           await connection.query(
             `UPDATE supplier_kg_deductions
-             SET contact_id = ?, date = ?, net_kg = ?, material_type = ?, notes = ?, transfer_contact_id = ?, linked_deduction_id = ?
+             SET contact_id = ?, date = ?, net_kg = ?, material_type = ?, notes = ?, transfer_contact_id = ?, linked_deduction_id = ?${entryColSql}
              WHERE id = ?`,
-            [supplier1Id, txnDate, numKg, materialType1, txnNotes, supplier2Id, pairedRow.id, id]
+            [supplier1Id, txnDate, numKg, materialType1, txnNotes, supplier2Id, pairedRow.id, ...entryVal1, id]
           );
           await connection.query(
             `UPDATE supplier_kg_deductions
-             SET contact_id = ?, date = ?, net_kg = ?, material_type = ?, notes = ?, transfer_contact_id = ?, linked_deduction_id = ?
+             SET contact_id = ?, date = ?, net_kg = ?, material_type = ?, notes = ?, transfer_contact_id = ?, linked_deduction_id = ?${entryColSql}
              WHERE id = ?`,
-            [supplier2Id, txnDate, numKg, materialType2, txnNotes, supplier1Id, id, pairedRow.id]
+            [supplier2Id, txnDate, numKg, materialType2, txnNotes, supplier1Id, id, ...entryVal2, pairedRow.id]
           );
         } else {
-          const [res2] = await connection.query(
-            `INSERT INTO supplier_kg_deductions (contact_id, date, net_kg, material_type, notes, linked_deduction_id, transfer_contact_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            [supplier2Id, txnDate, numKg, materialType2, txnNotes, id, supplier1Id]
-          );
+          const [res2] = hasEntryTypeCol
+            ? await connection.query(
+                `INSERT INTO supplier_kg_deductions (contact_id, date, net_kg, material_type, notes, linked_deduction_id, transfer_contact_id, entry_type)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                [supplier2Id, txnDate, numKg, materialType2, txnNotes, id, supplier1Id, entryType2]
+              )
+            : await connection.query(
+                `INSERT INTO supplier_kg_deductions (contact_id, date, net_kg, material_type, notes, linked_deduction_id, transfer_contact_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                [supplier2Id, txnDate, numKg, materialType2, txnNotes, id, supplier1Id]
+              );
           await connection.query(
             `UPDATE supplier_kg_deductions
-             SET contact_id = ?, date = ?, net_kg = ?, material_type = ?, notes = ?, transfer_contact_id = ?, linked_deduction_id = ?
+             SET contact_id = ?, date = ?, net_kg = ?, material_type = ?, notes = ?, transfer_contact_id = ?, linked_deduction_id = ?${entryColSql}
              WHERE id = ?`,
-            [supplier1Id, txnDate, numKg, materialType1, txnNotes, supplier2Id, res2.insertId, id]
+            [supplier1Id, txnDate, numKg, materialType1, txnNotes, supplier2Id, res2.insertId, ...entryVal1, id]
           );
         }
         affectedSupplierIds.push(supplier1Id, supplier2Id);
@@ -366,16 +436,16 @@ const SupplierKGDeduction = {
         if (hasLinkedCol && hasTransferCol) {
           await connection.query(
             `UPDATE supplier_kg_deductions
-             SET contact_id = ?, date = ?, net_kg = ?, material_type = ?, notes = ?, linked_deduction_id = NULL, transfer_contact_id = NULL
+             SET contact_id = ?, date = ?, net_kg = ?, material_type = ?, notes = ?, linked_deduction_id = NULL, transfer_contact_id = NULL${entryColSql}
              WHERE id = ?`,
-            [supplier1Id, txnDate, numKg, materialType1, txnNotes, id]
+            [supplier1Id, txnDate, numKg, materialType1, txnNotes, ...entryVal1, id]
           );
         } else {
           await connection.query(
             `UPDATE supplier_kg_deductions
-             SET contact_id = ?, date = ?, net_kg = ?, material_type = ?, notes = ?
+             SET contact_id = ?, date = ?, net_kg = ?, material_type = ?, notes = ?${entryColSql}
              WHERE id = ?`,
-            [supplier1Id, txnDate, numKg, materialType1, txnNotes, id]
+            [supplier1Id, txnDate, numKg, materialType1, txnNotes, ...entryVal1, id]
           );
         }
         affectedSupplierIds.push(supplier1Id);

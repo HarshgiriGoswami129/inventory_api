@@ -261,12 +261,19 @@ async function recalculateSupplierKGBalances(identifier, existingConnection = nu
     const openingNetKg = Math.max(0, parseFloat(sdRows[0]?.opening_net_kg) || 0);
     const materialType = sdRows[0]?.material_type || null;
 
-    // Step 3: Get total KG deductions for this supplier
-    const [kgDeductionRows] = await conn.query(
-      'SELECT COALESCE(SUM(net_kg), 0) AS total_kg_deductions FROM supplier_kg_deductions WHERE contact_id = ?',
-      [cId]
-    );
-    const totalKgDeductions = parseFloat(kgDeductionRows[0]?.total_kg_deductions) || 0;
+    // Step 3: Get total KG credits and debits for this supplier
+    const [kgEntryCols] = await conn.query("SHOW COLUMNS FROM supplier_kg_deductions LIKE 'entry_type'");
+    const hasEntryTypeCol = Boolean(kgEntryCols && kgEntryCols.length > 0);
+    const kgQuery = hasEntryTypeCol
+      ? `SELECT
+           COALESCE(SUM(CASE WHEN UPPER(COALESCE(entry_type, 'CR')) = 'DR' THEN 0 ELSE net_kg END), 0) AS total_kg_credits,
+           COALESCE(SUM(CASE WHEN UPPER(COALESCE(entry_type, 'CR')) = 'DR' THEN net_kg ELSE 0 END), 0) AS total_kg_debits
+         FROM supplier_kg_deductions WHERE contact_id = ?`
+      : `SELECT COALESCE(SUM(net_kg), 0) AS total_kg_credits, 0 AS total_kg_debits FROM supplier_kg_deductions WHERE contact_id = ?`;
+    const [kgDeductionRows] = await conn.query(kgQuery, [cId]);
+    const totalKgCredits = parseFloat(kgDeductionRows[0]?.total_kg_credits) || 0;
+    const totalKgDebits = parseFloat(kgDeductionRows[0]?.total_kg_debits) || 0;
+    const totalKgDeductions = parseFloat((totalKgCredits - totalKgDebits).toFixed(3));
 
     // Step 4: Get all purchase invoices for this supplier in chronological order
     const piConditions = [];
@@ -301,7 +308,7 @@ async function recalculateSupplierKGBalances(identifier, existingConnection = nu
     );
 
     // Step 5: FIFO Allocation for Net KG
-    let remainingDeduction = totalKgDeductions;
+    let remainingDeduction = Math.max(0, totalKgDeductions);
 
     // 1. Settle opening Net KG first
     const settledOpeningKg = Math.min(remainingDeduction, openingNetKg);
@@ -345,8 +352,8 @@ async function recalculateSupplierKGBalances(identifier, existingConnection = nu
     }
 
     // Step 6: Sync supplier_details total_net_kg
-    // Total Net KG = Opening Net KG + All PI Net KG - All Deductions
-    const calculatedSupplierTotalNetKg = parseFloat((openingNetKg + totalInvoicesNetKg - totalKgDeductions).toFixed(3));
+    // Total Net KG = Opening Net KG + All PI Net KG + Debit Adjustments - Credit Deductions
+    const calculatedSupplierTotalNetKg = parseFloat((openingNetKg + totalInvoicesNetKg + totalKgDebits - totalKgCredits).toFixed(3));
     if (sdRows.length > 0) {
       await conn.query(
         'UPDATE supplier_details SET total_net_kg = ?, material_type = COALESCE(material_type, ?) WHERE contact_id = ?',
