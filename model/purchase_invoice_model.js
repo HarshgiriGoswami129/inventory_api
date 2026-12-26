@@ -1449,15 +1449,24 @@ const PurchaseInvoice = {
 
     let availableFinishes = [];
     if (resolvedItemCode) {
-      const [finishRows] = await db.query(
-        `SELECT DISTINCT TRIM(finish) AS finish
-         FROM inventory_items
-         WHERE item_code = ?
-           AND finish IS NOT NULL
-           AND TRIM(finish) != ''
-         ORDER BY finish ASC`,
-        [resolvedItemCode]
-      );
+      const finishSql = resolvedSupplier
+        ? `SELECT DISTINCT TRIM(finish) AS finish
+           FROM inventory_items
+           WHERE item_code = ?
+             AND UPPER(TRIM(COALESCE(user, ''))) = UPPER(TRIM(?))
+             AND finish IS NOT NULL
+             AND TRIM(finish) != ''
+           ORDER BY finish ASC`
+        : `SELECT DISTINCT TRIM(finish) AS finish
+           FROM inventory_items
+           WHERE item_code = ?
+             AND finish IS NOT NULL
+             AND TRIM(finish) != ''
+           ORDER BY finish ASC`;
+      const finishParams = resolvedSupplier
+        ? [resolvedItemCode, resolvedSupplier]
+        : [resolvedItemCode];
+      const [finishRows] = await db.query(finishSql, finishParams);
       availableFinishes = finishRows.map((r) => r.finish).filter(Boolean);
     }
 
@@ -1473,11 +1482,12 @@ const PurchaseInvoice = {
              OR code_user LIKE CONCAT(?, '_%')
           ORDER BY
             (code_user = ?) DESC,
-            (item_code = ? AND user = ? AND LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?)) DESC,
-            (item_code = ? AND LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?)) DESC,
-            (item_code = ? AND user = ? AND COALESCE(TRIM(finish), '') = '') DESC,
-            (item_code = ? AND COALESCE(TRIM(finish), '') = '') DESC,
+            (item_code = ? AND UPPER(TRIM(COALESCE(user, ''))) = UPPER(TRIM(?)) AND LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?)) DESC,
+            (item_code = ? AND UPPER(TRIM(COALESCE(user, ''))) = UPPER(TRIM(?)) AND COALESCE(TRIM(finish), '') = '') DESC,
+            (item_code = ? AND UPPER(TRIM(COALESCE(user, ''))) = UPPER(TRIM(?))) DESC,
             (code_user = ?) DESC,
+            (item_code = ? AND LOWER(TRIM(COALESCE(finish, ''))) = LOWER(?)) DESC,
+            (item_code = ? AND COALESCE(TRIM(finish), '') = '') DESC,
             id DESC
           LIMIT 1
         `;
@@ -1487,14 +1497,16 @@ const PurchaseInvoice = {
           lookupCode,
           targetCodeUser,
           resolvedItemCode,
-          resolvedSupplier,
+          resolvedSupplier || '',
           normalizedFinish,
           resolvedItemCode,
-          normalizedFinish,
+          resolvedSupplier || '',
           resolvedItemCode,
-          resolvedSupplier,
-          resolvedItemCode,
+          resolvedSupplier || '',
           lookupCode,
+          resolvedItemCode,
+          normalizedFinish,
+          resolvedItemCode,
         ]);
       } else {
         const defaultCodeUser = `${resolvedItemCode}${resolvedSupplier || ''}`;
@@ -1506,10 +1518,10 @@ const PurchaseInvoice = {
              OR code_user LIKE CONCAT(?, '_%')
           ORDER BY
             (code_user = ?) DESC,
-            (item_code = ? AND user = ? AND COALESCE(TRIM(finish), '') = '') DESC,
-            (item_code = ? AND COALESCE(TRIM(finish), '') = '') DESC,
+            (item_code = ? AND UPPER(TRIM(COALESCE(user, ''))) = UPPER(TRIM(?)) AND COALESCE(TRIM(finish), '') = '') DESC,
+            (item_code = ? AND UPPER(TRIM(COALESCE(user, ''))) = UPPER(TRIM(?))) DESC,
             (code_user = ?) DESC,
-            (item_code = ? AND user = ?) DESC,
+            (item_code = ? AND COALESCE(TRIM(finish), '') = '') DESC,
             id DESC
           LIMIT 1
         `;
@@ -1519,11 +1531,11 @@ const PurchaseInvoice = {
           lookupCode,
           defaultCodeUser,
           resolvedItemCode,
-          resolvedSupplier,
+          resolvedSupplier || '',
           resolvedItemCode,
+          resolvedSupplier || '',
           lookupCode,
           resolvedItemCode,
-          resolvedSupplier,
         ]);
       }
     } else {
